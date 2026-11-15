@@ -3,5 +3,6 @@ build
 dist
 opt175b
 *.txt
+!requirements.txt
 *.pt
 *egg-info*
