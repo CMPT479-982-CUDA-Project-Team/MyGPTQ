@@ -1,0 +1,5 @@
+model,parameters,dataset,wbits,nsamples,seqlen,seed,groupsize,percdamp,sym,trits,act_order,static_groups,gpu,torch_version,quantization_seconds
+facebook/opt-125m,125239296,wikitext2,4,128,2048,0,-1,0.01,False,False,False,False,NVIDIA RTX 2000 Ada Generation,2.9.1+cu130,47.513200412000515
+facebook/opt-350m,331196416,wikitext2,4,128,2048,0,-1,0.01,False,False,False,False,NVIDIA RTX 2000 Ada Generation,2.9.1+cu130,140.90259286400033
+facebook/opt-1.3b,1315758080,wikitext2,4,128,2048,0,-1,0.01,False,False,False,False,NVIDIA RTX 2000 Ada Generation,2.9.1+cu130,396.7805311680004
+facebook/opt-2.7b,2651596800,wikitext2,4,128,2048,0,-1,0.01,False,False,False,False,NVIDIA RTX 2000 Ada Generation,2.9.1+cu130,724.6245691280001

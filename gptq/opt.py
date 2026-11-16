@@ -1,4 +1,6 @@
+import csv
 import time
+from pathlib import Path
 
 import torch
 import torch.nn as nn
@@ -432,8 +434,23 @@ if __name__ == '__main__':
         '--static-groups', action='store_true',
         help='Whether to use static groups; recommended when using `--actorder` for more efficient inference.'
     )
+    parser.add_argument(
+        '--quantize-only', action='store_true',
+        help='Run GPTQ quantization and skip perplexity evaluation and inference benchmarking.'
+    )
+    parser.add_argument(
+        '--timing-csv', type=Path,
+        help='Append quantization time and run settings to this CSV file.'
+    )
 
     args = parser.parse_args()
+
+    if args.quantize_only or args.timing_csv is not None:
+        if args.wbits == 16 or args.nearest or args.load:
+            parser.error('--quantize-only and --timing-csv require GPTQ quantization '
+                         '(--wbits 2, 3, or 4, without --nearest or --load).')
+        if args.quantize_only and args.benchmark:
+            parser.error('--quantize-only cannot be combined with --benchmark.')
 
     if args.load:
         model = load_quant3(args.model, args.load)
@@ -446,9 +463,48 @@ if __name__ == '__main__':
     )
 
     if args.wbits < 16 and not args.nearest:
-        tick = time.time()
+        # Synchronize both boundaries so asynchronous CUDA work is included.
+        torch.cuda.synchronize(DEV)
+        tick = time.perf_counter()
         quantizers = opt_sequential(model, dataloader, DEV)
-        print(time.time() - tick)
+        torch.cuda.synchronize(DEV)
+        quantization_seconds = time.perf_counter() - tick
+        print('GPTQ quantization time: %.3f seconds (%.2f minutes)' % (
+            quantization_seconds, quantization_seconds / 60
+        ))
+        if args.timing_csv is not None:
+            row = {
+                'model': args.model,
+                'parameters': sum(p.numel() for p in model.parameters()),
+                'dataset': args.dataset,
+                'wbits': args.wbits,
+                'nsamples': args.nsamples,
+                'seqlen': model.seqlen,
+                'seed': args.seed,
+                'groupsize': args.groupsize,
+                'percdamp': args.percdamp,
+                'sym': args.sym,
+                'trits': args.trits,
+                'act_order': args.act_order,
+                'static_groups': args.static_groups,
+                'gpu': torch.cuda.get_device_name(DEV),
+                'torch_version': torch.__version__,
+                'quantization_seconds': quantization_seconds,
+            }
+            args.timing_csv.parent.mkdir(parents=True, exist_ok=True)
+            with args.timing_csv.open('a+', newline='') as timing_file:
+                timing_file.seek(0, 2)
+                writer = csv.DictWriter(timing_file, fieldnames=row.keys())
+                if timing_file.tell() == 0:
+                    writer.writeheader()
+                writer.writerow(row)
+            print('Timing appended to %s' % args.timing_csv)
+
+    if args.quantize_only:
+        if args.save:
+            opt_pack3(model, quantizers)
+            torch.save(model.state_dict(), args.save)
+        raise SystemExit(0)
 
     if args.benchmark:
         gpus = [torch.device('cuda:%d' % i) for i in range(torch.cuda.device_count())]
