@@ -1,4 +1,3 @@
-import csv
 import time
 from pathlib import Path
 
@@ -8,6 +7,7 @@ import torch.nn as nn
 from gptq import *
 from modelutils import *
 from quant import *
+from benchmarkutils import QuantizationTracker, TimingCSV
 
 
 def get_opt(model):
@@ -440,10 +440,17 @@ if __name__ == '__main__':
     )
     parser.add_argument(
         '--timing-csv', type=Path,
-        help='Append quantization time and run settings to this CSV file.'
+        help='Append quantization time, memory measurements, and run settings to this CSV file.'
+    )
+    parser.add_argument(
+        '--memory-interval', type=float, default=0.1,
+        help='Memory sampling interval in seconds (default: 0.1).'
     )
 
     args = parser.parse_args()
+
+    if not 0 < args.memory_interval < float('inf'):
+        parser.error('--memory-interval must be finite and positive.')
 
     if args.quantize_only or args.timing_csv is not None:
         if args.wbits == 16 or args.nearest or args.load:
@@ -451,6 +458,8 @@ if __name__ == '__main__':
                          '(--wbits 2, 3, or 4, without --nearest or --load).')
         if args.quantize_only and args.benchmark:
             parser.error('--quantize-only cannot be combined with --benchmark.')
+
+    timing_csv = TimingCSV(args.timing_csv) if args.timing_csv is not None else None
 
     if args.load:
         model = load_quant3(args.model, args.load)
@@ -463,15 +472,16 @@ if __name__ == '__main__':
     )
 
     if args.wbits < 16 and not args.nearest:
-        # Synchronize both boundaries so asynchronous CUDA work is included.
-        torch.cuda.synchronize(DEV)
-        tick = time.perf_counter()
-        quantizers = opt_sequential(model, dataloader, DEV)
-        torch.cuda.synchronize(DEV)
-        quantization_seconds = time.perf_counter() - tick
+        with QuantizationTracker(DEV, args.memory_interval) as tracker:
+            quantizers = opt_sequential(model, dataloader, DEV)
+        quantization_seconds = tracker.elapsed_seconds
         print('GPTQ quantization time: %.3f seconds (%.2f minutes)' % (
             quantization_seconds, quantization_seconds / 60
         ))
+        for name in ('vram_allocated', 'vram_reserved', 'cpu_rss', 'cpu_vms'):
+            print('%s: peak %.3f GiB, average %.3f GiB' % (
+                name, tracker.metrics[name + '_peak_gib'], tracker.metrics[name + '_avg_gib']
+            ))
         if args.timing_csv is not None:
             row = {
                 'model': args.model,
@@ -491,13 +501,8 @@ if __name__ == '__main__':
                 'torch_version': torch.__version__,
                 'quantization_seconds': quantization_seconds,
             }
-            args.timing_csv.parent.mkdir(parents=True, exist_ok=True)
-            with args.timing_csv.open('a+', newline='') as timing_file:
-                timing_file.seek(0, 2)
-                writer = csv.DictWriter(timing_file, fieldnames=row.keys())
-                if timing_file.tell() == 0:
-                    writer.writeheader()
-                writer.writerow(row)
+            row.update(tracker.metrics)
+            timing_csv.append(row)
             print('Timing appended to %s' % args.timing_csv)
 
     if args.quantize_only:
