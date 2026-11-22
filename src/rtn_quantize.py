@@ -1,15 +1,21 @@
 """ entry point for plain RTN quantization """
 
-import numpy as np
+from sys import platform
+
 import torch
 import torch.nn as nn
-from dataclasses import dataclass
-import torch.nn.functional as F
 import os
+import time
 
 from datautils import get_loaders
 from opt_model_utils import OPTModelAdapter
-from quant_common import QuantConfig, QuantMethod, QuantParams, QuantizedWeight, fit_quant_params, make_quant4_model_from_quantized_weights, to_codes, dequantize, LayerQuantizer, quantize_model
+from quant_common import (
+    QuantConfig, QuantMethod, QuantizedWeight,
+    fit_quant_params,
+    make_quant4_model_from_quantized_weights,
+    to_codes, LayerQuantizer, quantize_model,
+    save_quant_info_to_json
+)
 
 class RTNLayerQuantizer(LayerQuantizer):
     """Plain RTN quantization method for a linear layer."""
@@ -55,16 +61,24 @@ if __name__ == "__main__":
     )
 
     print("Quantizing model using RTN...")
+    start_time = time.time()
     quantized_weights = quantize_model(model, opt_adapter, method, dataloader, torch.device("cuda"), cfg)
+    end_time = time.time()
+    print(f"Quantization completed in {end_time - start_time:.2f} seconds.")
 
     print("Creating quantized model from quantized weights...")
     make_quant4_model_from_quantized_weights(model, opt_adapter, quantized_weights, cfg)
 
-    print("Saving quantized model state dict to output/quantized_model_rtn.pt...")
+    # TODO: save to a folder for each run after code settles down
+    checkpoint_path = "output/quantized_model_rtn_4bit.pt"
+    info_path = "output/quantized_model_rtn_4bit_info.json"
+
+    print("Saving quantized model state dict to output/quantized_model_rtn_4bit.pt...")
     # create output directory if it doesn't exist
     os.makedirs("output", exist_ok=True)
-    # TODO: save group size and other quantization parameters as well, for loading later
-    torch.save(model.state_dict(), "output/quantized_model_rtn_4bit.pt")
+    torch.save(model.state_dict(), checkpoint_path)
+
+    save_quant_info_to_json("RTN", model_name, cfg, checkpoint_path, end_time - start_time, info_path)
 
     print("All Done.")
 

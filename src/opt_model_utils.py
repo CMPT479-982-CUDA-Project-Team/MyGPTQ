@@ -2,6 +2,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import transformers
 
 
 DEV = torch.device('cuda:0')
@@ -65,6 +66,25 @@ def print_opt_model_info(model):
     for layer in model.model.decoder.layers:
         total_quantizable_sub_layers += len(find_linear_layers(layer))
     print(f"  Total Quantizable Sub-layers: {total_quantizable_sub_layers}")
+
+def create_blank_opt_model(model_name, default_dtype=torch.float32):
+    """Create a blank OPT model with the same architecture as the given model name."""
+    from transformers import OPTConfig, OPTForCausalLM
+    config = OPTConfig.from_pretrained(model_name)
+
+    def noop(*args, **kwargs):
+        pass
+    torch.nn.init.kaiming_uniform_ = noop 
+    torch.nn.init.uniform_ = noop 
+    torch.nn.init.normal_ = noop 
+
+    torch.set_default_dtype(torch.half)
+    transformers.modeling_utils._init_weights = False
+    torch.set_default_dtype(torch.half)
+    model = OPTForCausalLM(config)
+    torch.set_default_dtype(torch.float)
+    model.seqlen = config.max_position_embeddings
+    return model
 
 if __name__ == "__main__":
     model_name = "facebook/opt-1.3b"  # Example model name

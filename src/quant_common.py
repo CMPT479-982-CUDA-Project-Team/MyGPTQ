@@ -6,7 +6,7 @@ import torch.nn as nn
 from dataclasses import dataclass
 import torch.nn.functional as F
 
-from opt_model_utils import OPTModelAdapter, find_layers
+from opt_model_utils import OPTModelAdapter, find_layers, create_blank_opt_model
 
 
 # basic quantization function (copied from official GPTQ repo)
@@ -190,22 +190,23 @@ class QuantMethod(Protocol):
     """Return a LayerQuantizer for a linear layer with the given quantization configuration."""
     def for_layer(self, cfg: QuantConfig) -> LayerQuantizer: ...
 
+@torch.no_grad()
 def capture_block_inputs(model: nn.Module, adapter: OPTModelAdapter, dataloader, dev, nsamples) -> tuple[tuple, dict]:
     """Capture the inputs to the first block of the model. Returns input tenser X and a dict of kwargs (e.g., attention_mask) to pass to the block."""
     blocks = adapter.blocks(model)
     if not blocks:
         raise ValueError("Model has no blocks to capture inputs from.")
-    first_block = blocks[0]
+
     pre_block_modules = adapter.pre_block_modules(model)
     for module in pre_block_modules:
         module.to(dev)
+    blocks[0].to(dev)
 
     dtype = next(iter(model.parameters())).dtype
     inps = torch.zeros(
         (nsamples, model.seqlen, model.config.hidden_size), dtype=dtype, device=dev
     )
-    #cache = {'i': 0, 'attention_mask': None}
-    i = 0
+    cache = {'i': 0}
     captured_kwargs = {}
 
     # YHB: trick for capturing the input to the first layer of the model, and storing it in `inps`
@@ -217,19 +218,21 @@ def capture_block_inputs(model: nn.Module, adapter: OPTModelAdapter, dataloader,
             #inps[cache['i']] = inp
             #cache['i'] += 1
             #cache['attention_mask'] = kwargs['attention_mask']
-            inps[i] = inp
-            i += 1
+            inps[cache['i']] = inp
+            cache['i'] += 1
             captured_kwargs.update(kwargs)
             raise ValueError
-    first_block = Catcher(first_block)
-    for batch in dataloader:
-        try:
-            model(batch[0].to(dev))
-        except ValueError:
-            pass
-    first_block = first_block.module
+    blocks[0] = Catcher(blocks[0])
+    try:
+        for batch in dataloader:
+            try:
+                model(batch[0].to(dev))
+            except ValueError:
+                pass
+    finally:
+        blocks[0] = blocks[0].module
 
-    first_block = first_block.cpu()
+    blocks[0] = blocks[0].cpu()
     for module in pre_block_modules:
         module.cpu() # note: this is inplace, no need to assign back to model
     torch.cuda.empty_cache()
@@ -327,3 +330,58 @@ def make_quant4_model_from_quantized_weights(model, adapter: OPTModelAdapter, qu
             raise ValueError(f"Quantized weight for layer '{name}' not found in quantized_weights.")
         quantized_layer.set_quantized_weight(quantized_weights[name])
     print("Done packing quantized weights into QuantizedLinearLayerPacked4 layers.")
+
+def load_quantized_opt_model(model_name, adapter: OPTModelAdapter, checkpoint_path: str, cfg: QuantConfig):
+    """Load a quantized model from a file. The model must use QuantizedLinearLayerPacked4 layers."""
+
+    # 1. create a blank model with the given architecture
+    model = create_blank_opt_model(model_name, default_dtype=torch.float16)
+
+    # 2. make the model use quantized layers
+    model = model.eval()
+    # make_quant4_models already takes care of this
+    #layers = find_layers(model, layer_type=nn.Linear)
+    # TODO: use adapter to find the unquantized layers instead of hardcoding the names?
+    #for name in ['model.decoder.project_out', 'model.decoder.project_in', 'lm_head']:
+    #    if name in layers:
+    #        del layers[name]
+    make_quant4_model(model, adapter, cfg)
+
+    # 3. load the quantized model state dict
+    state_dict = torch.load(checkpoint_path, map_location='cpu')
+    model.load_state_dict(state_dict)
+    model.seqlen = model.config.max_position_embeddings
+    return model
+
+def save_quant_info_to_json(method_name: str, model_name: str, cfg: QuantConfig, checkpoint_path: str, time_cost: float, output_json_path: str):
+    """Save quantization info to a JSON file."""
+    import json
+    import time
+    import torch
+    import hashlib
+
+    # compute sha256 hash of the saved model file
+    sha256 = hashlib.sha256()
+    with open(checkpoint_path, "rb") as f:
+        while True:
+            data = f.read(65536)  # read in 64kb chunks
+            if not data:
+                break
+            sha256.update(data)
+
+    # save cfg and stats as JSON
+    gpu_model = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "N/A"
+    stats = {
+        "model_name": model_name,
+        "quantization_method": method_name,
+        "quantization_bits": cfg.bits,
+        "quantization_sym": cfg.sym,
+        "quantization_maxq": cfg.maxq,
+        "quantization_group_size": cfg.group_size,
+        "quantization_time_cost": time_cost,
+        "GPU": gpu_model,
+        "checkpoint_sha256": sha256.hexdigest(),
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+    }
+    with open(output_json_path, "w") as f:
+        json.dump(stats, f, indent=4)
