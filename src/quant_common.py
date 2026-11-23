@@ -65,6 +65,10 @@ class QuantizedWeight:
     zero: torch.Tensor            # [rows, n_groups]
     g_idx: torch.Tensor  # [cols] group index of each column (handles act-order - what does this mean?)
 
+    def to(self, device) -> "QuantizedWeight":
+        return QuantizedWeight(codes=self.codes.to(device), scale=self.scale.to(device),
+                               zero=self.zero.to(device), g_idx=self.g_idx.to(device))
+
     def dequantize(self) -> torch.Tensor:
         s = self.scale[:, self.g_idx]
         z = self.zero[:, self.g_idx]
@@ -185,7 +189,7 @@ class LayerQuantizer(Protocol):
 
 class QuantMethod(Protocol):
     needs_calibration: bool
-    calibration_smaples: int = 0  # input samples to use for calibration (if needed by quantization method)
+    calibration_samples: int = 0  # input samples to use for calibration (if needed by quantization method)
 
     """Return a LayerQuantizer for a linear layer with the given quantization configuration."""
     def for_layer(self, cfg: QuantConfig) -> LayerQuantizer: ...
@@ -255,7 +259,7 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
 
     inps, kwargs = None, None
     if method.needs_calibration:
-        inps, kwargs = capture_block_inputs(model, adapter, dataloader, dev, method.calibration_smaples)  # the generic Catcher
+        inps, kwargs = capture_block_inputs(model, adapter, dataloader, dev, method.calibration_samples)  # the generic Catcher
 
     outs = torch.zeros_like(inps) if inps is not None else None
 
@@ -263,7 +267,7 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
     for i in range(len(blocks)):
         block = blocks[i].to(dev)
         linear_layers = adapter.linear_sublayers(block)
-        layer_quantizers = {name: method.for_layer(cfg) for name, _ in linear_layers}
+        layer_quantizers = {name: method.for_layer(cfg) for name in linear_layers}
 
         # collect calibration data for this block if needed (passed to the layer_quantizers we just created)
         if method.needs_calibration:
@@ -287,13 +291,14 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
         #             (except the first one, which is from the quantized rerun of the previous 
         #             layer) are calculated using the unquantized weight matrices of previous sub 
         #             layers in this layer
-        for name, linear_layer in linear_layers:
+        for name, linear_layer in linear_layers.items():
             print(i, name)
             print('Quantizing ...')
             layer_quantizer = layer_quantizers[name]
             quantized_weight = layer_quantizer.quantize_layer(linear_layer, inps)
             linear_layer.weight.data = quantized_weight.dequantize().to(linear_layer.weight.dtype)
-            results[f'model.decoder.layers.{i}.{name}'] = quantized_weight # TODO: remove magic string
+            # keep results on CPU
+            results[f'model.decoder.layers.{i}.{name}'] = quantized_weight.to('cpu') # TODO: remove magic string
 
         # YHB: rerun the block for all samples with the quantized weights, and collect the output for the next layer
         outs = run_block(block, inps, outs, kwargs) if method.needs_calibration else None
@@ -311,7 +316,7 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
 """Replace the linear layers in the model with QuantizedLinearLayerPacked4 layers, for save & load."""
 def make_quant4_model(model, adapter: OPTModelAdapter, cfg: QuantConfig):
     for i, block in enumerate(adapter.blocks(model)):
-        for name, linear in adapter.linear_sublayers(block):
+        for name, linear in adapter.linear_sublayers(block).items():
             parent_name, _, attr = name.rpartition('.')
             quantized_layer = QuantizedLinearLayerPacked4(linear.in_features, linear.out_features, group_size=cfg.group_size, use_bias=linear.bias is not None)
             if linear.bias is not None:

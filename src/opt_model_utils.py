@@ -50,7 +50,7 @@ class OPTModelAdapter:
         return results
 
     def linear_sublayers(self, module) -> dict[str, nn.Module]:
-        return find_linear_layers(module).items()
+        return find_linear_layers(module)
 
 def print_opt_model_info(model):
     print("Model Info:")
