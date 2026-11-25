@@ -65,10 +65,14 @@ class GPTQQuantMethod(QuantMethod):
     def for_layer(self, cfg: QuantConfig, layer: nn.Linear) -> LayerQuantizer:
         return GPTQLayerQuantizer(cfg, layer, self.percdamp, self.blocksize, self.act_order)
 
-class GPTQLayerQuantizerCUDA(LayerQuantizer):
+class GPTQLayerQuantizerCUDA_V0(LayerQuantizer):
     """GPTQ quantization method for a linear layer."""
-    def __init__(self, cfg: QuantConfig):
+    def __init__(self, cfg: QuantConfig, layer: nn.Linear, percdamp=0.01, blocksize=128, act_order=False):
         super().__init__(cfg)
+        self.percdamp = percdamp
+        self.blocksize = blocksize
+        self.act_order = act_order
+        self.loss = None
 
     def add_batch(self, input: torch.Tensor, output: torch.Tensor):
         # TODO: Implement
@@ -79,15 +83,18 @@ class GPTQLayerQuantizerCUDA(LayerQuantizer):
         # TODO: Implement the GPTQ quantization logic here
         pass
 
-class GPTQQuantMethodCUDA(QuantMethod):
+class GPTQQuantMethodCUDA_V0(QuantMethod):
     """GPTQ quantization method for a model."""
-    def __init__(self, cfg: QuantConfig):
+    def __init__(self, cfg: QuantConfig, nsamples=128, percdamp=0.01, blocksize=128, act_order=False):
         self.cfg = cfg
         self.needs_calibration = True  # GPTQ needs calibration
-        self.calibration_samples = 128  # Number of samples for calibration
+        self.calibration_samples = nsamples  # Number of samples for calibration
+        self.percdamp = percdamp
+        self.blocksize = blocksize
+        self.act_order = act_order
 
     def for_layer(self, cfg: QuantConfig, layer: nn.Linear) -> LayerQuantizer:
-        return GPTQLayerQuantizerCUDA(cfg)
+        return GPTQLayerQuantizerCUDA_V0(cfg, layer, self.percdamp, self.blocksize, self.act_order)
 
 
 if __name__ == "__main__":
