@@ -41,7 +41,7 @@ class RTNQuantMethod(QuantMethod):
         self.needs_calibration = False  # RTN doesn't need calibration
         self.calibration_samples = 0  # Number of samples for calibration
 
-    def for_layer(self, cfg: QuantConfig) -> LayerQuantizer:
+    def for_layer(self, cfg: QuantConfig, layer: nn.Module) -> LayerQuantizer:
         return RTNLayerQuantizer(cfg)
 
 if __name__ == "__main__":

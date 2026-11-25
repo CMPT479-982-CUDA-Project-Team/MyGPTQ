@@ -191,8 +191,8 @@ class QuantMethod(Protocol):
     needs_calibration: bool
     calibration_samples: int = 0  # input samples to use for calibration (if needed by quantization method)
 
-    """Return a LayerQuantizer for a linear layer with the given quantization configuration."""
-    def for_layer(self, cfg: QuantConfig) -> LayerQuantizer: ...
+    """Return a LayerQuantizer for the given linear layer and quantization configuration."""
+    def for_layer(self, cfg: QuantConfig, layer: nn.Module) -> LayerQuantizer: ...
 
 @torch.no_grad()
 def capture_block_inputs(model: nn.Module, adapter: OPTModelAdapter, dataloader, dev, nsamples) -> tuple[tuple, dict]:
@@ -267,7 +267,7 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
     for i in range(len(blocks)):
         block = blocks[i].to(dev)
         linear_layers = adapter.linear_sublayers(block)
-        layer_quantizers = {name: method.for_layer(cfg) for name in linear_layers}
+        layer_quantizers = {name: method.for_layer(cfg, layer) for name, layer in linear_layers.items()}
 
         # collect calibration data for this block if needed (passed to the layer_quantizers we just created)
         if method.needs_calibration:
