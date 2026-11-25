@@ -1,3 +1,4 @@
+import gc
 import math
 from typing import Optional, Protocol
 import numpy as np
@@ -7,21 +8,13 @@ from dataclasses import dataclass
 import torch.nn.functional as F
 
 from opt_model_utils import OPTModelAdapter, find_layers, create_blank_opt_model
-
-
-# basic quantization function (copied from official GPTQ repo)
-# TODO: fuse into GPTQ quantization CUDA kernel
-def quantize(x, scale, zero, maxq):
-    if maxq < 0:
-        return (x > scale / 2).float() * scale + (x < zero / 2).float() * zero
-    q = torch.clamp(torch.round(x / scale) + zero, 0, maxq)
-    return scale * (q - zero)
+from gptq_core import Quantizer
 
 @dataclass(frozen=True)
 class QuantConfig:
     bits: int
-    sym: bool = False             # use symmetric quantization (zero point is always 0)?
-    group_size: int = -1          # how many rows share the same scale & zero; -1 = not using groups
+    sym: bool = False             # use symmetric quantization (zero point fixed at the middle code, (maxq + 1) / 2)?
+    group_size: int = -1          # how many columns share the same scale & zero; -1 = not using groups
 
     @property
     def maxq(self) -> int:
@@ -33,19 +26,11 @@ class QuantParams:
     zero: torch.Tensor            # [rows, 1]
 
 def fit_quant_params(w: torch.Tensor, cfg: QuantConfig) -> QuantParams:
-    """Min/max grid per row of w ([rows, cols]); range always includes 0."""
-    # Note: 95%?
-    xmin = w.min(dim=1, keepdim=True).values.clamp(max=0)
-    xmax = w.max(dim=1, keepdim=True).values.clamp(min=0)
-    if cfg.sym:
-        xmax = torch.maximum(-xmin, xmax)
-        xmin = -xmax
-    empty = (xmin == 0) & (xmax == 0)
-    xmin, xmax = xmin.masked_fill(empty, -1), xmax.masked_fill(empty, 1)
-    scale = (xmax - xmin) / cfg.maxq
-    zero = (torch.full_like(scale, (cfg.maxq + 1) / 2) if cfg.sym
-            else torch.round(-xmin / scale))
-    return QuantParams(scale, zero)
+    """Min/max grid per row of w ([rows, cols]); range always includes 0.
+    Uses gptq_core.Quantizer (same as GPTQ and the reference), computed in fp32."""
+    quantizer = Quantizer(cfg.bits, cfg.sym)
+    quantizer.find_params(w.float())
+    return QuantParams(quantizer.scale, quantizer.zero)
 
 """Return uint8 codes"""
 def to_codes(w: torch.Tensor, qp: QuantParams, maxq: int) -> torch.Tensor:
@@ -191,12 +176,14 @@ class QuantMethod(Protocol):
     needs_calibration: bool
     calibration_samples: int = 0  # input samples to use for calibration (if needed by quantization method)
 
-    """Return a LayerQuantizer for a linear layer with the given quantization configuration."""
-    def for_layer(self, cfg: QuantConfig) -> LayerQuantizer: ...
+    """Return a LayerQuantizer for the given linear layer and quantization configuration."""
+    def for_layer(self, cfg: QuantConfig, layer: nn.Module) -> LayerQuantizer: ...
 
 @torch.no_grad()
-def capture_block_inputs(model: nn.Module, adapter: OPTModelAdapter, dataloader, dev, nsamples) -> tuple[tuple, dict]:
-    """Capture the inputs to the first block of the model. Returns input tenser X and a dict of kwargs (e.g., attention_mask) to pass to the block."""
+def capture_block_inputs(model: nn.Module, adapter: OPTModelAdapter, dataloader, dev, nsamples, act_device=None) -> tuple[tuple, dict]:
+    """Capture the inputs to the first block of the model. Returns input tenser X and a dict of kwargs (e.g., attention_mask) to pass to the block.
+    act_device: where to keep X (default: dev). Use "cpu" for models whose activations don't fit next to a block
+    on the GPU (from Ahmed's run_gptq_c4_big.py)."""
     blocks = adapter.blocks(model)
     if not blocks:
         raise ValueError("Model has no blocks to capture inputs from.")
@@ -208,7 +195,7 @@ def capture_block_inputs(model: nn.Module, adapter: OPTModelAdapter, dataloader,
 
     dtype = next(iter(model.parameters())).dtype
     inps = torch.zeros(
-        (nsamples, model.seqlen, model.config.hidden_size), dtype=dtype, device=dev
+        (nsamples, model.seqlen, model.config.hidden_size), dtype=dtype, device=act_device or dev
     )
     cache = {'i': 0}
     captured_kwargs = {}
@@ -243,15 +230,18 @@ def capture_block_inputs(model: nn.Module, adapter: OPTModelAdapter, dataloader,
 
     return (inps, captured_kwargs)
 
-def run_block(block: nn.Module, inps: torch.Tensor, outs: torch.Tensor, kwargs: dict) -> torch.Tensor:
-    """Run a block of the model on the given inputs and kwargs. Returns a stacked output tensor."""
+def run_block(block: nn.Module, inps: torch.Tensor, outs: torch.Tensor, kwargs: dict, dev=None) -> torch.Tensor:
+    """Run a block of the model on the given inputs and kwargs. Returns a stacked output tensor.
+    If inps/outs live on the CPU, each sample is copied to dev (the block's device) and the result back."""
     for i in range(inps.shape[0]):
-        outs[i] = block(inps[i].unsqueeze(0), **kwargs)[0]
+        outs[i] = block(inps[i].unsqueeze(0).to(dev or inps.device), **kwargs)[0]
     return outs
 
 @torch.no_grad()
-def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMethod, dataloader, dev, cfg: QuantConfig) -> dict[str, QuantizedWeight]:
-    """Quantize all linear layers in the model using the specified quantization configuration. Returns a dict of QuantizedWeight."""
+def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMethod, dataloader, dev, cfg: QuantConfig, act_device=None) -> dict[str, QuantizedWeight]:
+    """Quantize all linear layers in the model using the specified quantization configuration. Returns a dict of QuantizedWeight.
+    act_device: where to keep the calibration activations (default: dev; "cpu" saves 2 x nsamples x seqlen x hidden
+    fp16 of VRAM at the cost of one host<->device copy per sample per pass)."""
     
     use_cache = model.config.use_cache
     model.config.use_cache = False
@@ -259,7 +249,7 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
 
     inps, kwargs = None, None
     if method.needs_calibration:
-        inps, kwargs = capture_block_inputs(model, adapter, dataloader, dev, method.calibration_samples)  # the generic Catcher
+        inps, kwargs = capture_block_inputs(model, adapter, dataloader, dev, method.calibration_samples, act_device)  # the generic Catcher
 
     outs = torch.zeros_like(inps) if inps is not None else None
 
@@ -267,7 +257,7 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
     for i in range(len(blocks)):
         block = blocks[i].to(dev)
         linear_layers = adapter.linear_sublayers(block)
-        layer_quantizers = {name: method.for_layer(cfg) for name in linear_layers}
+        layer_quantizers = {name: method.for_layer(cfg, layer) for name, layer in linear_layers.items()}
 
         # collect calibration data for this block if needed (passed to the layer_quantizers we just created)
         if method.needs_calibration:
@@ -282,7 +272,7 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
                 handles.append(linear_layers[name].register_forward_hook(add_batch(name)))
             # YHB: run the forward pass of the layer for all calibration data
             # YHB: the forward hook will be called for each sub layer, and the input data will be added to the LayerQuantizer object
-            outs = run_block(block, inps, outs, kwargs)
+            outs = run_block(block, inps, outs, kwargs, dev)
             for h in handles:
                 h.remove()
 
@@ -301,7 +291,7 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
             results[f'model.decoder.layers.{i}.{name}'] = quantized_weight.to('cpu') # TODO: remove magic string
 
         # YHB: rerun the block for all samples with the quantized weights, and collect the output for the next layer
-        outs = run_block(block, inps, outs, kwargs) if method.needs_calibration else None
+        outs = run_block(block, inps, outs, kwargs, dev) if method.needs_calibration else None
         blocks[i] = block.cpu()
         del block
         del layer_quantizers
@@ -310,6 +300,11 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
         inps, outs = outs, inps
 
     model.config.use_cache = use_cache
+    # The Catcher closure keeps `inps` alive (local class -> ref cycle) until the next gc,
+    # which would pin ~nsamples*seqlen*hidden fp16 on the GPU during eval (1.3 GB for 2.7b).
+    del inps, outs, kwargs
+    gc.collect()
+    torch.cuda.empty_cache()
 
     return results
 
@@ -336,11 +331,11 @@ def make_quant4_model_from_quantized_weights(model, adapter: OPTModelAdapter, qu
         quantized_layer.set_quantized_weight(quantized_weights[name])
     print("Done packing quantized weights into QuantizedLinearLayerPacked4 layers.")
 
-def load_quantized_opt_model(model_name, adapter: OPTModelAdapter, checkpoint_path: str, cfg: QuantConfig):
+def load_quantized_opt_model(model_name, adapter: OPTModelAdapter, checkpoint_path: str, cfg: QuantConfig, cache_dir=None):
     """Load a quantized model from a file. The model must use QuantizedLinearLayerPacked4 layers."""
 
     # 1. create a blank model with the given architecture
-    model = create_blank_opt_model(model_name, default_dtype=torch.float16)
+    model = create_blank_opt_model(model_name, default_dtype=torch.float16, cache_dir=cache_dir)
 
     # 2. make the model use quantized layers
     model = model.eval()
@@ -358,8 +353,8 @@ def load_quantized_opt_model(model_name, adapter: OPTModelAdapter, checkpoint_pa
     model.seqlen = model.config.max_position_embeddings
     return model
 
-def save_quant_info_to_json(method_name: str, model_name: str, cfg: QuantConfig, checkpoint_path: str, time_cost: float, output_json_path: str):
-    """Save quantization info to a JSON file."""
+def save_quant_info_to_json(method_name: str, model_name: str, cfg: QuantConfig, checkpoint_path: str, time_cost: float, output_json_path: str, extra: Optional[dict] = None):
+    """Save quantization info to a JSON file. `extra` holds run options (seqlen, seed, method options, ...)."""
     import json
     import time
     import torch
@@ -387,6 +382,7 @@ def save_quant_info_to_json(method_name: str, model_name: str, cfg: QuantConfig,
         "GPU": gpu_model,
         "checkpoint_sha256": sha256.hexdigest(),
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+        **(extra or {}),
     }
     with open(output_json_path, "w") as f:
         json.dump(stats, f, indent=4)

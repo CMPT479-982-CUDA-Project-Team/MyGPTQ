@@ -1,20 +1,14 @@
 """ entry point for plain RTN quantization """
 
-from sys import platform
+import argparse
 
 import torch
 import torch.nn as nn
-import os
-import time
 
-from datautils import get_loaders
-from opt_model_utils import OPTModelAdapter
 from quant_common import (
     QuantConfig, QuantMethod, QuantizedWeight,
     fit_quant_params,
-    make_quant4_model_from_quantized_weights,
-    to_codes, LayerQuantizer, quantize_model,
-    save_quant_info_to_json
+    to_codes, LayerQuantizer,
 )
 
 class RTNLayerQuantizer(LayerQuantizer):
@@ -28,7 +22,9 @@ class RTNLayerQuantizer(LayerQuantizer):
 
     def quantize_layer(self, layer: nn.Linear, x: torch.Tensor) -> QuantizedWeight:
         """Quantize a linear layer using simple RTN."""
-        w = layer.weight.data
+        if self.cfg.group_size != -1:
+            raise NotImplementedError("RTN supports per-row quantization only (group_size=-1).")
+        w = layer.weight.data.float()
         qp = fit_quant_params(w, self.cfg)
         codes = to_codes(w, qp, self.cfg.maxq)
         g_idx = torch.zeros_like(codes[0], dtype=torch.long)  # all columns belong to the same group
@@ -41,44 +37,18 @@ class RTNQuantMethod(QuantMethod):
         self.needs_calibration = False  # RTN doesn't need calibration
         self.calibration_samples = 0  # Number of samples for calibration
 
-    def for_layer(self, cfg: QuantConfig) -> LayerQuantizer:
+    def for_layer(self, cfg: QuantConfig, layer: nn.Module) -> LayerQuantizer:
         return RTNLayerQuantizer(cfg)
 
 if __name__ == "__main__":
-    # Example usage
-    model_name = "facebook/opt-1.3b"  # Example model name
-    from opt_model_utils import get_opt, print_opt_model_info
-    model = get_opt(model_name)
-    print_opt_model_info(model)
+    """
+    Usage (from the repo root):
+        python src/rtn_quantize.py --models 125m --bits 4 --eval
+    """
+    from run_utils import add_common_cli_args, run_quantization
 
-    opt_adapter = OPTModelAdapter()
+    p = argparse.ArgumentParser(description="Round-to-nearest quantization of OPT models")
+    add_common_cli_args(p)
+    args = p.parse_args()
 
-    cfg = QuantConfig(bits=4, sym=True)  # Example quantization config
-    method = RTNQuantMethod(cfg)
-
-    dataloader, testloader = get_loaders(
-        "c4", nsamples=128, seed=123, model=model_name, seqlen=model.seqlen
-    )
-
-    print("Quantizing model using RTN...")
-    start_time = time.time()
-    quantized_weights = quantize_model(model, opt_adapter, method, dataloader, torch.device("cuda"), cfg)
-    end_time = time.time()
-    print(f"Quantization completed in {end_time - start_time:.2f} seconds.")
-
-    print("Creating quantized model from quantized weights...")
-    make_quant4_model_from_quantized_weights(model, opt_adapter, quantized_weights, cfg)
-
-    # TODO: save to a folder for each run after code settles down
-    checkpoint_path = "output/quantized_model_rtn_4bit.pt"
-    info_path = "output/quantized_model_rtn_4bit_info.json"
-
-    print("Saving quantized model state dict to output/quantized_model_rtn_4bit.pt...")
-    # create output directory if it doesn't exist
-    os.makedirs("output", exist_ok=True)
-    torch.save(model.state_dict(), checkpoint_path)
-
-    save_quant_info_to_json("RTN", model_name, cfg, checkpoint_path, end_time - start_time, info_path)
-
-    print("All Done.")
-
+    run_quantization(args, "RTN", make_method=lambda cfg: RTNQuantMethod(cfg), needs_calibration=False)

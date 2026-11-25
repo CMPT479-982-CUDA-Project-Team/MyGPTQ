@@ -8,7 +8,7 @@ import transformers
 DEV = torch.device('cuda:0')
 
 # copied from official GPTQ repo
-def get_opt(model_name):
+def get_opt(model_name, cache_dir=None):
     import torch
     def skip(*args, **kwargs):
         pass
@@ -16,7 +16,7 @@ def get_opt(model_name):
     torch.nn.init.uniform_ = skip
     torch.nn.init.normal_ = skip
     from transformers import OPTForCausalLM
-    model = OPTForCausalLM.from_pretrained(model_name, torch_dtype='auto')
+    model = OPTForCausalLM.from_pretrained(model_name, torch_dtype='auto', cache_dir=cache_dir)
     model.seqlen = model.config.max_position_embeddings
     return model
 
@@ -67,10 +67,10 @@ def print_opt_model_info(model):
         total_quantizable_sub_layers += len(find_linear_layers(layer))
     print(f"  Total Quantizable Sub-layers: {total_quantizable_sub_layers}")
 
-def create_blank_opt_model(model_name, default_dtype=torch.float32):
+def create_blank_opt_model(model_name, default_dtype=torch.float32, cache_dir=None):
     """Create a blank OPT model with the same architecture as the given model name."""
     from transformers import OPTConfig, OPTForCausalLM
-    config = OPTConfig.from_pretrained(model_name)
+    config = OPTConfig.from_pretrained(model_name, cache_dir=cache_dir)
 
     def noop(*args, **kwargs):
         pass
