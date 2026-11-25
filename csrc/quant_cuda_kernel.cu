@@ -1,0 +1,130 @@
+// CUDA kernels for quant_cuda. Bindings are in quant_cuda.cpp.
+// Include ATen (not torch/extension.h) in .cu files: keeps Python/pybind headers out of nvcc.
+#include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
+
+#include <cstdint>
+
+// One thread per packed byte -> two output codes.
+__global__ void unpack_4bit_kernel(const uint8_t* packed, uint8_t* out, int64_t n_packed)
+{
+    int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x;
+    if (i >= n_packed) return;
+    uint8_t b = packed[i];
+    // Row-major [rows, cols/2] -> [rows, cols]: packed index i maps to output 2i, 2i+1.
+    out[2 * i] = b >> 4;
+    out[2 * i + 1] = b & 0x0F;
+}
+
+void unpack_4bit_cuda(const at::Tensor& packed, at::Tensor& out)
+{
+    const at::cuda::OptionalCUDAGuard guard(packed.device());
+    const int64_t n = packed.numel();
+    if (n == 0) return;
+    constexpr int threads = 256;
+    const int64_t blocks = (n + threads - 1) / threads;
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    unpack_4bit_kernel<<<blocks, threads, 0, stream>>>(packed.data_ptr<uint8_t>(), out.data_ptr<uint8_t>(), n);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+__device__ __forceinline__ float clamp(float x, float minVal, float maxVal)
+{
+    return fminf(fmaxf(x, minVal), maxVal);
+}
+
+// first GPTQ quantization kernel, output unpacked weights
+// WARNING: --group_size and --sym are ignored for now
+// always use 1d block size 1024
+// TODO: consider symmetric quantization
+#define GPTQ_BLOCK_SIZE 1024
+#define GPTQ_LAZY_BATCH_SIZE 128
+#define MAXQ_4BIT 15.0
+
+__global__ void gptq_quant_4bit_kernel_v0(float* weight, const float* scales,
+                                          const float* zeros, const float* h_inv, float* err, uint8_t* qweight, int* counter,
+                                          int64_t n_rows, int64_t n_cols/*, int64_t n_cols_per_group*/)
+{
+    int gptq_batch_phase_count = (n_cols + GPTQ_LAZY_BATCH_SIZE - 1) / GPTQ_LAZY_BATCH_SIZE;
+    int target_row = blockIdx.x;
+    for (int batch_phase = 0; batch_phase < gptq_batch_phase_count; batch_phase++)
+    {
+        int batch_col_start = batch_phase * GPTQ_LAZY_BATCH_SIZE;
+        for (int i = 0; i < GPTQ_LAZY_BATCH_SIZE; ++i)
+        {
+            int cur_q_col = batch_col_start + i;
+            if (cur_q_col < n_cols)
+            {
+                // Step 1: quantize a single column (1 block only uses 1 thread)
+                // TODO: add coarsening so that one block handles multiple rows
+                if (threadIdx.x == 0 && target_row < n_rows)
+                {
+                    int q_elem_idx = n_cols * target_row + cur_q_col;
+                    float unquantized = weight[q_elem_idx];
+                    // quantize column
+                    float scale = scales[target_row];
+                    float zero = zeros[target_row];
+                    float quantized = clamp(rintf(__fdiv_rn(unquantized, scale)) + zero, 0.0f, MAXQ_4BIT);
+                    qweight[q_elem_idx] = static_cast<uint8_t>(quantized);
+                    // quantization error
+                    float dequantized = (quantized - zero) * scale;
+                    int err_idx = GPTQ_LAZY_BATCH_SIZE * target_row + i;
+                    err[err_idx] = (unquantized - dequantized) / h_inv[n_cols * cur_q_col + cur_q_col];
+                }
+            }
+            __syncthreads();
+            if (cur_q_col < n_cols)
+            {
+                // Step 2: use the first GPTQ_LAZY_BATCH_SIZE threads to updates weights in columns [cur_q_col, batch_col_start+GPTQ_LAZY_BATCH_SIZE-1], for all rows
+                int cur_update_col = batch_col_start + threadIdx.x;
+                if (cur_update_col >= cur_q_col && cur_update_col < n_cols && threadIdx.x < GPTQ_LAZY_BATCH_SIZE &&
+                    target_row < n_rows)
+                {
+                    int weight_elem_idx = n_cols * target_row + cur_update_col;
+                    float old_weight = weight[weight_elem_idx];
+                    float err_val = err[GPTQ_LAZY_BATCH_SIZE * target_row + i];
+                    float h_inv_val = h_inv[n_cols * cur_q_col + cur_update_col];
+                    float new_weight = old_weight - err_val * h_inv_val;
+                    weight[weight_elem_idx] = new_weight;
+                }
+            }
+            __syncthreads();
+        }
+        // Step 3: update all remaining weights (columns to the right of the current batch)
+        if (target_row < n_rows)
+        {
+            for (int cur_update_col = batch_col_start + GPTQ_LAZY_BATCH_SIZE + threadIdx.x; cur_update_col < n_cols; cur_update_col += blockDim.x)
+            {
+                int weight_elem_idx = n_cols * target_row + cur_update_col;
+                float old_weight = weight[weight_elem_idx];
+                // need to mult(dot product) row target_row of err and 
+                // col (cur_update_col - batch_col_start - GPTQ_LAZY_BATCH_SIZE) of slice h_inv[batch_col_start:(batch_col_start+GPTQ_LAZY_BATCH_SIZE), (batch_col_start+GPTQ_LAZY_BATCH_SIZE):n_cols]
+                float dot_product = 0.0;
+                for (int k = 0; k < GPTQ_LAZY_BATCH_SIZE; ++k)
+                {
+                    float err_val = err[GPTQ_LAZY_BATCH_SIZE * target_row + k];
+                    float h_inv_val = h_inv[n_cols * (batch_col_start + k) + cur_update_col];
+                    dot_product += err_val * h_inv_val;
+                }
+                float new_weight = old_weight - dot_product;
+                weight[weight_elem_idx] = new_weight;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+void gptq_quant_4bit_cuda_v0(float* weight, const float* scales,
+                         const float* zeros, const float* h_inv, float* err, uint8_t* qweight, int* counter,
+                         int64_t n_rows, int64_t n_cols)
+{
+    //const at::cuda::OptionalCUDAGuard guard(at::device_of(weight));
+    if (n_rows == 0 || n_cols == 0) return;
+    dim3 block_dim(GPTQ_BLOCK_SIZE, 1, 1);
+    dim3 grid_dim(n_rows, 1, 1); // one block per row, each block handles all columns in batches of GPTQ_LAZY_BATCH_SIZE
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    gptq_quant_4bit_kernel_v0<<<grid_dim, block_dim, 0, stream>>>(weight, scales, zeros, h_inv, err, qweight, counter,
+                                                              n_rows, n_cols);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
