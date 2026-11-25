@@ -4,6 +4,12 @@
 
 // ---- launchers (defined in quant_cuda_kernel.cu) ----
 void unpack_4bit_cuda(const torch::Tensor& packed, torch::Tensor& out);
+void gptq_quant_4bit_cuda_v0(float* weight, const float* scales,
+                             const float* zeros, const float* h_inv, float* err, uint8_t* qweight, int* counter,
+                             int64_t n_rows, int64_t n_cols);
+
+// must match GPTQ_LAZY_BATCH_SIZE in quant_cuda_kernel.cu (err holds one batch of errors per row)
+#define GPTQ_LAZY_BATCH_SIZE 128
 
 #define CHECK_CUDA(x) TORCH_CHECK((x).is_cuda(), #x " must be a CUDA tensor")
 #define CHECK_CONTIGUOUS(x) TORCH_CHECK((x).is_contiguous(), #x " must be contiguous")
@@ -23,24 +29,31 @@ torch::Tensor unpack_4bit(const torch::Tensor& packed) {
   return out;
 }
 
-torch::Tensor gptq_quant_4bit_v0(const torch::Tensor& weight, const torch::Tensor& scales, const torch::Tensor& zeros, const torch::Tensor& h_inv, const torch::Tensor& err, const torch::Tensor& qweight, const torch::Tensor& counter) {
+// GPTQ (no groups, no act-order) on one weight matrix. Returns uint8 codes [rows, cols].
+// weight: [rows, cols] fp32 (not modified; the kernel works on a copy)
+// scales, zeros: [rows] or [rows, 1] fp32 per-row grid (from gptq_core.Quantizer.find_params)
+// h_inv: [cols, cols] fp32, upper Cholesky factor of H^-1 (Hinv in gptq_core.GPTQ.quantize)
+torch::Tensor gptq_quant_4bit_v0(const torch::Tensor& weight, const torch::Tensor& scales,
+                                 const torch::Tensor& zeros, const torch::Tensor& h_inv) {
   CHECK_INPUT(weight);
   CHECK_INPUT(scales);
   CHECK_INPUT(zeros);
   CHECK_INPUT(h_inv);
-  CHECK_INPUT(err);
-  CHECK_INPUT(qweight);
-  CHECK_INPUT(counter);
 
   TORCH_CHECK(weight.scalar_type() == torch::kFloat32, "weight must be float32");
   TORCH_CHECK(scales.scalar_type() == torch::kFloat32, "scales must be float32");
   TORCH_CHECK(zeros.scalar_type() == torch::kFloat32, "zeros must be float32");
   TORCH_CHECK(h_inv.scalar_type() == torch::kFloat32, "h_inv must be float32");
-  TORCH_CHECK(err.scalar_type() == torch::kFloat32, "err must be float32");
-  TORCH_CHECK(qweight.scalar_type() == torch::kUInt8, "qweight must be uint8");
-  TORCH_CHECK(counter.scalar_type() == torch::kInt32, "counter must be int32");
 
-  gptq_quant_4bit_kernel_v0(weight.data_ptr<float>(), scales.data_ptr<float>(), zeros.data_ptr<float>(), h_inv.data_ptr<float>(), err.data_ptr<float>(), qweight.data_ptr<uint8_t>(), counter.data_ptr<int>(), weight.size(0), weight.size(1));
+  const int64_t n_rows = weight.size(0), n_cols = weight.size(1);
+  auto weight_copy = weight.clone();  // the kernel updates the weights in place (error compensation)
+  // scaled quantization errors of the current lazy batch, [n_rows, GPTQ_LAZY_BATCH_SIZE], in global memory
+  auto err = torch::zeros({n_rows, GPTQ_LAZY_BATCH_SIZE}, weight.options());
+  auto qweight = torch::empty({n_rows, n_cols}, weight.options().dtype(torch::kUInt8));
+
+  gptq_quant_4bit_cuda_v0(weight_copy.data_ptr<float>(), scales.data_ptr<float>(), zeros.data_ptr<float>(),
+                          h_inv.data_ptr<float>(), err.data_ptr<float>(), qweight.data_ptr<uint8_t>(),
+                          nullptr /* counter: not used by the kernel anymore */, n_rows, n_cols);
   return qweight;
 }
 

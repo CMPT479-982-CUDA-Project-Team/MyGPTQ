@@ -18,7 +18,7 @@ from torch.utils import cpp_extension
 ROOT = Path(__file__).resolve().parent
 CSRC = Path("csrc")  # setuptools requires sources relative to setup.py
 
-sources = sorted(str(p.relative_to(ROOT)) for p in (ROOT / CSRC).glob("*.c[pu]*"))
+sources = sorted(str(p.relative_to(ROOT)) for p in (ROOT / CSRC).iterdir() if p.suffix in (".cpp", ".cu"))
 
 setup(
     name="quant_cuda",
