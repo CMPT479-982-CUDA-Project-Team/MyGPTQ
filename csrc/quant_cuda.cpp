@@ -23,6 +23,28 @@ torch::Tensor unpack_4bit(const torch::Tensor& packed) {
   return out;
 }
 
+torch::Tensor gptq_quant_4bit_v0(const torch::Tensor& weight, const torch::Tensor& scales, const torch::Tensor& zeros, const torch::Tensor& h_inv, const torch::Tensor& err, const torch::Tensor& qweight, const torch::Tensor& counter) {
+  CHECK_INPUT(weight);
+  CHECK_INPUT(scales);
+  CHECK_INPUT(zeros);
+  CHECK_INPUT(h_inv);
+  CHECK_INPUT(err);
+  CHECK_INPUT(qweight);
+  CHECK_INPUT(counter);
+
+  TORCH_CHECK(weight.scalar_type() == torch::kFloat32, "weight must be float32");
+  TORCH_CHECK(scales.scalar_type() == torch::kFloat32, "scales must be float32");
+  TORCH_CHECK(zeros.scalar_type() == torch::kFloat32, "zeros must be float32");
+  TORCH_CHECK(h_inv.scalar_type() == torch::kFloat32, "h_inv must be float32");
+  TORCH_CHECK(err.scalar_type() == torch::kFloat32, "err must be float32");
+  TORCH_CHECK(qweight.scalar_type() == torch::kUInt8, "qweight must be uint8");
+  TORCH_CHECK(counter.scalar_type() == torch::kInt32, "counter must be int32");
+
+  gptq_quant_4bit_kernel_v0(weight.data_ptr<float>(), scales.data_ptr<float>(), zeros.data_ptr<float>(), h_inv.data_ptr<float>(), err.data_ptr<float>(), qweight.data_ptr<uint8_t>(), counter.data_ptr<int>(), weight.size(0), weight.size(1));
+  return qweight;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("unpack_4bit", &unpack_4bit, "Unpack 4-bit codes [rows, cols/2] -> [rows, cols] (uint8, CUDA)");
+  m.def("gptq_quant_4bit_v0", &gptq_quant_4bit_v0, "GPTQ quantization (v0) (float32, CUDA)");
 }
