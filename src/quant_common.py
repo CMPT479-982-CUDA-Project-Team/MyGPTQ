@@ -7,21 +7,13 @@ from dataclasses import dataclass
 import torch.nn.functional as F
 
 from opt_model_utils import OPTModelAdapter, find_layers, create_blank_opt_model
-
-
-# basic quantization function (copied from official GPTQ repo)
-# TODO: fuse into GPTQ quantization CUDA kernel
-def quantize(x, scale, zero, maxq):
-    if maxq < 0:
-        return (x > scale / 2).float() * scale + (x < zero / 2).float() * zero
-    q = torch.clamp(torch.round(x / scale) + zero, 0, maxq)
-    return scale * (q - zero)
+from gptq_core import Quantizer
 
 @dataclass(frozen=True)
 class QuantConfig:
     bits: int
-    sym: bool = False             # use symmetric quantization (zero point is always 0)?
-    group_size: int = -1          # how many rows share the same scale & zero; -1 = not using groups
+    sym: bool = False             # use symmetric quantization (zero point fixed at the middle code, (maxq + 1) / 2)?
+    group_size: int = -1          # how many columns share the same scale & zero; -1 = not using groups
 
     @property
     def maxq(self) -> int:
@@ -33,19 +25,11 @@ class QuantParams:
     zero: torch.Tensor            # [rows, 1]
 
 def fit_quant_params(w: torch.Tensor, cfg: QuantConfig) -> QuantParams:
-    """Min/max grid per row of w ([rows, cols]); range always includes 0."""
-    # Note: 95%?
-    xmin = w.min(dim=1, keepdim=True).values.clamp(max=0)
-    xmax = w.max(dim=1, keepdim=True).values.clamp(min=0)
-    if cfg.sym:
-        xmax = torch.maximum(-xmin, xmax)
-        xmin = -xmax
-    empty = (xmin == 0) & (xmax == 0)
-    xmin, xmax = xmin.masked_fill(empty, -1), xmax.masked_fill(empty, 1)
-    scale = (xmax - xmin) / cfg.maxq
-    zero = (torch.full_like(scale, (cfg.maxq + 1) / 2) if cfg.sym
-            else torch.round(-xmin / scale))
-    return QuantParams(scale, zero)
+    """Min/max grid per row of w ([rows, cols]); range always includes 0.
+    Uses gptq_core.Quantizer (same as GPTQ and the reference), computed in fp32."""
+    quantizer = Quantizer(cfg.bits, cfg.sym)
+    quantizer.find_params(w.float())
+    return QuantParams(quantizer.scale, quantizer.zero)
 
 """Return uint8 codes"""
 def to_codes(w: torch.Tensor, qp: QuantParams, maxq: int) -> torch.Tensor:

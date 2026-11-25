@@ -28,7 +28,9 @@ class RTNLayerQuantizer(LayerQuantizer):
 
     def quantize_layer(self, layer: nn.Linear, x: torch.Tensor) -> QuantizedWeight:
         """Quantize a linear layer using simple RTN."""
-        w = layer.weight.data
+        if self.cfg.group_size != -1:
+            raise NotImplementedError("RTN supports per-row quantization only (group_size=-1).")
+        w = layer.weight.data.float()
         qp = fit_quant_params(w, self.cfg)
         codes = to_codes(w, qp, self.cfg.maxq)
         g_idx = torch.zeros_like(codes[0], dtype=torch.long)  # all columns belong to the same group
