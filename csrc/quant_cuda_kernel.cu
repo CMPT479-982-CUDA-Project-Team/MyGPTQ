@@ -35,7 +35,7 @@ __device__ __forceinline__ float clamp(float x, float minVal, float maxVal)
 }
 
 // first GPTQ quantization kernel, output unpacked weights
-// does not consider groups for now
+// WARNING: --group_size and --sym are ignored for now
 // always use 1d block size 1024
 // TODO: consider symmetric quantization
 #define GPTQ_BLOCK_SIZE 1024

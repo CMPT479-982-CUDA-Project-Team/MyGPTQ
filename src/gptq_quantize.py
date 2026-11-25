@@ -65,23 +65,51 @@ class GPTQQuantMethod(QuantMethod):
     def for_layer(self, cfg: QuantConfig, layer: nn.Linear) -> LayerQuantizer:
         return GPTQLayerQuantizer(cfg, layer, self.percdamp, self.blocksize, self.act_order)
 
+import quant_cuda
+
 class GPTQLayerQuantizerCUDA_V0(LayerQuantizer):
     """GPTQ quantization method for a linear layer."""
     def __init__(self, cfg: QuantConfig, layer: nn.Linear, percdamp=0.01, blocksize=128, act_order=False):
         super().__init__(cfg)
+        # TODO: have standalone hessian accumulation instead of using a GPTQ object
+        self.gptq = GPTQ(layer) # allocates the [cols, cols] Hessian on the layer's device
         self.percdamp = percdamp
         self.blocksize = blocksize
         self.act_order = act_order
         self.loss = None
 
     def add_batch(self, input: torch.Tensor, output: torch.Tensor):
-        # TODO: Implement
-        pass
+        self.gptq.add_batch(input) # output isn't needed by GPTQ
 
     def quantize_layer(self, layer: nn.Linear, x: torch.Tensor) -> QuantizedWeight:
         """Quantize a linear layer using GPTQ. x is the input to the layer."""
         # TODO: Implement the GPTQ quantization logic here
-        pass
+        # TODO: support FP16 input
+        W = layer.weight.data.clone().float()
+        H = self.gptq.H
+        del self.gptq.H # like gptq_core: the Hessian is freed once the local H is replaced by its Cholesky factors below
+        # copied from gptq_core
+        dead = torch.diag(H) == 0
+        H[dead, dead] = 1
+        W[:, dead] = 0
+
+        quantizer = Quantizer(self.cfg.bits, self.cfg.sym)
+        quantizer.find_params(W)
+
+        #if act_order:
+        #    perm = torch.argsort(torch.diag(H), descending=True)
+        #    W, H = W[:, perm], H[perm][:, perm]
+        #self.perm = perm if act_order else None  # MyGPTQ: needed to map groups back to columns
+
+        idx = torch.arange(self.gptq.cols, device=W.device)
+        H[idx, idx] += self.percdamp * torch.mean(torch.diag(H))
+        H = torch.linalg.cholesky(H)
+        H = torch.cholesky_inverse(H)
+        Hinv = torch.linalg.cholesky(H, upper=True).contiguous()
+
+        q_code = quant_cuda.gptq_quant_4bit_v0(W, quantizer.scale.contiguous(), quantizer.zero.contiguous(), Hinv)
+        g_idx = torch.zeros(self.gptq.cols, dtype=torch.long, device=W.device)
+        return QuantizedWeight(codes=q_code, scale=quantizer.scale, zero=quantizer.zero, g_idx=g_idx)
 
 class GPTQQuantMethodCUDA_V0(QuantMethod):
     """GPTQ quantization method for a model."""
@@ -112,12 +140,22 @@ if __name__ == "__main__":
     p.add_argument("--act-order", action="store_true", help="quantize columns by decreasing diag(H)")
     p.add_argument("--percdamp", type=float, default=0.01)
     p.add_argument("--blocksize", type=int, default=128)
+    p.add_argument("--method", type=str, default="torch", choices=["cuda_v0", "torch"], help="quantization method")
     args = p.parse_args()
+    method_name = ""
+
+    if args.method == "cuda_v0":
+        method_name = "GPTQ_CUDA_V0"
+        make_method = lambda cfg: GPTQQuantMethodCUDA_V0(cfg, nsamples=args.nsamples_train, percdamp=args.percdamp,
+                                                        blocksize=args.blocksize, act_order=args.act_order)
+    else:
+        method_name = "GPTQ_TORCH"
+        make_method = lambda cfg: GPTQQuantMethod(cfg, nsamples=args.nsamples_train, percdamp=args.percdamp,
+                                                    blocksize=args.blocksize, act_order=args.act_order)
 
     run_quantization(
         args, "GPTQ",
-        make_method=lambda cfg: GPTQQuantMethod(cfg, nsamples=args.nsamples_train, percdamp=args.percdamp,
-                                                blocksize=args.blocksize, act_order=args.act_order),
+        make_method=make_method,
         needs_calibration=True, act_order=args.act_order,
         extra_info=dict(percdamp=args.percdamp, blocksize=args.blocksize),
     )
