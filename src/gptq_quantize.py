@@ -1,18 +1,14 @@
 """ entry point for GPTQ quantization """
 
+import argparse
+
 import torch
 import torch.nn as nn
-import os
-import time
 
-from datautils import get_loaders
-from opt_model_utils import OPTModelAdapter
 from gptq_core import GPTQ, Quantizer
 from quant_common import (
     QuantConfig, QuantMethod, QuantizedWeight, QuantParams,
-    make_quant4_model_from_quantized_weights,
-    to_codes, LayerQuantizer, quantize_model,
-    save_quant_info_to_json
+    to_codes, LayerQuantizer,
 )
 
 def build_quantized_weight(gptq: GPTQ, cfg: QuantConfig) -> QuantizedWeight:
@@ -95,39 +91,26 @@ class GPTQQuantMethodCUDA(QuantMethod):
 
 
 if __name__ == "__main__":
-    # Example usage
-    model_name = "facebook/opt-1.3b"  # Example model name
-    from opt_model_utils import get_opt, print_opt_model_info
-    model = get_opt(model_name)
-    print_opt_model_info(model)
+    """
+    Usage (from the repo root):
+        python src/gptq_quantize.py                                    # 125m..2.7b, 4/3 bits
+        python src/gptq_quantize.py --models 125m --bits 4 --eval      # quantize + train/val C4 PPL
+        python src/gptq_quantize.py --models 125m --bits 4 --nsamples-train 8 --nsamples-eval 4 --eval  # smoke test
+        python src/gptq_quantize.py --models 125m --bits 16 4 --eval   # 16 = FP16 baseline (no quant)
+    """
+    from run_utils import add_common_cli_args, run_quantization
 
-    opt_adapter = OPTModelAdapter()
+    p = argparse.ArgumentParser(description="GPTQ quantization of OPT models")
+    add_common_cli_args(p)
+    p.add_argument("--act-order", action="store_true", help="quantize columns by decreasing diag(H)")
+    p.add_argument("--percdamp", type=float, default=0.01)
+    p.add_argument("--blocksize", type=int, default=128)
+    args = p.parse_args()
 
-    cfg = QuantConfig(bits=4, sym=True)  # Example quantization config
-    method = GPTQQuantMethod(cfg)
-
-    dataloader, testloader = get_loaders(
-        "c4", nsamples=128, seed=123, model=model_name, seqlen=model.seqlen
+    run_quantization(
+        args, "GPTQ",
+        make_method=lambda cfg: GPTQQuantMethod(cfg, nsamples=args.nsamples_train, percdamp=args.percdamp,
+                                                blocksize=args.blocksize, act_order=args.act_order),
+        needs_calibration=True, act_order=args.act_order,
+        extra_info=dict(percdamp=args.percdamp, blocksize=args.blocksize),
     )
-
-    print("Quantizing model using GPTQ...")
-    start_time = time.time()
-    quantized_weights = quantize_model(model, opt_adapter, method, dataloader, torch.device("cuda"), cfg)
-    end_time = time.time()
-    print(f"Quantization completed in {end_time - start_time:.2f} seconds.")
-
-    print("Creating quantized model from quantized weights...")
-    make_quant4_model_from_quantized_weights(model, opt_adapter, quantized_weights, cfg)
-
-    # TODO: save to a folder for each run after code settles down
-    checkpoint_path = "output/quantized_model_gptq_4bit.pt"
-    info_path = "output/quantized_model_gptq_4bit_info.json"
-
-    print("Saving quantized model state dict to output/quantized_model_gptq_4bit.pt...")
-    # create output directory if it doesn't exist
-    os.makedirs("output", exist_ok=True)
-    torch.save(model.state_dict(), checkpoint_path)
-
-    save_quant_info_to_json("GPTQ", model_name, cfg, checkpoint_path, end_time - start_time, info_path)
-
-    print("All Done.")

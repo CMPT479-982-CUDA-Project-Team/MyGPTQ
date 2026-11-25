@@ -320,11 +320,11 @@ def make_quant4_model_from_quantized_weights(model, adapter: OPTModelAdapter, qu
         quantized_layer.set_quantized_weight(quantized_weights[name])
     print("Done packing quantized weights into QuantizedLinearLayerPacked4 layers.")
 
-def load_quantized_opt_model(model_name, adapter: OPTModelAdapter, checkpoint_path: str, cfg: QuantConfig):
+def load_quantized_opt_model(model_name, adapter: OPTModelAdapter, checkpoint_path: str, cfg: QuantConfig, cache_dir=None):
     """Load a quantized model from a file. The model must use QuantizedLinearLayerPacked4 layers."""
 
     # 1. create a blank model with the given architecture
-    model = create_blank_opt_model(model_name, default_dtype=torch.float16)
+    model = create_blank_opt_model(model_name, default_dtype=torch.float16, cache_dir=cache_dir)
 
     # 2. make the model use quantized layers
     model = model.eval()
@@ -342,8 +342,8 @@ def load_quantized_opt_model(model_name, adapter: OPTModelAdapter, checkpoint_pa
     model.seqlen = model.config.max_position_embeddings
     return model
 
-def save_quant_info_to_json(method_name: str, model_name: str, cfg: QuantConfig, checkpoint_path: str, time_cost: float, output_json_path: str):
-    """Save quantization info to a JSON file."""
+def save_quant_info_to_json(method_name: str, model_name: str, cfg: QuantConfig, checkpoint_path: str, time_cost: float, output_json_path: str, extra: Optional[dict] = None):
+    """Save quantization info to a JSON file. `extra` holds run options (seqlen, seed, method options, ...)."""
     import json
     import time
     import torch
@@ -371,6 +371,7 @@ def save_quant_info_to_json(method_name: str, model_name: str, cfg: QuantConfig,
         "GPU": gpu_model,
         "checkpoint_sha256": sha256.hexdigest(),
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+        **(extra or {}),
     }
     with open(output_json_path, "w") as f:
         json.dump(stats, f, indent=4)
