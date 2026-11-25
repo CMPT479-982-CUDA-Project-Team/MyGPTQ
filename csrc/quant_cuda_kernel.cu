@@ -121,10 +121,10 @@ void gptq_quant_4bit_cuda_v0(float* weight, const float* scales,
 {
     //const at::cuda::OptionalCUDAGuard guard(at::device_of(weight));
     if (n_rows == 0 || n_cols == 0) return;
-    int3 block_dim(GPTQ_BLOCK_SIZE, 1, 1);
-    const int64_t blocks = n_rows; // one block per row, each block handles all columns in batches of GPTQ_LAZY_BATCH_SIZE
+    dim3 block_dim(GPTQ_BLOCK_SIZE, 1, 1);
+    dim3 grid_dim(n_rows, 1, 1); // one block per row, each block handles all columns in batches of GPTQ_LAZY_BATCH_SIZE
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    gptq_quant_4bit_kernel_v0<<<blocks, threads, 0, stream>>>(weight, scales, zeros, h_inv, err, qweight, counter,
+    gptq_quant_4bit_kernel_v0<<<grid_dim, block_dim, 0, stream>>>(weight, scales, zeros, h_inv, err, qweight, counter,
                                                               n_rows, n_cols);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
