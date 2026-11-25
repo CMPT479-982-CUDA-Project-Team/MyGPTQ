@@ -22,6 +22,8 @@ def main():
     p.add_argument("--nsamples-eval", type=int, default=256, help="validation windows")
     p.add_argument("--no-train", action="store_true", help="skip train PPL (the calibration windows)")
     p.add_argument("--device", default="cuda")
+    p.add_argument("--sequential", action="store_true",
+                   help="evaluate block by block (for models that don't fit on the GPU as a whole)")
     p.add_argument("--out", default="results/quant_c4_ppl.csv", help="CSV, appended per run")
     p.add_argument("--cache-dir", default=DEFAULT_ROOT)
     args = p.parse_args()
@@ -47,7 +49,7 @@ def main():
         base = dict(model=name, method=info["quantization_method"], params="", wbits=cfg.bits,
                     sym=cfg.sym, groupsize=cfg.group_size, act_order=info.get("act_order", False),
                     quant_seconds=round(info["quantization_time_cost"], 1))
-        rows = eval_rows(model.to(args.device), splits, seqlen, args.device, base)
+        rows = eval_rows(model, splits, seqlen, args.device, base, sequential=args.sequential)
         append_csv_rows(args.out, rows)
         print(f"{run_dir}: " + "  ".join(f"{r['split']} PPL {r['ppl']:.2f}" for r in rows), flush=True)
 

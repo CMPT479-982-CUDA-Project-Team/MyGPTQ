@@ -1,3 +1,4 @@
+import gc
 import math
 from typing import Optional, Protocol
 import numpy as np
@@ -179,8 +180,10 @@ class QuantMethod(Protocol):
     def for_layer(self, cfg: QuantConfig, layer: nn.Module) -> LayerQuantizer: ...
 
 @torch.no_grad()
-def capture_block_inputs(model: nn.Module, adapter: OPTModelAdapter, dataloader, dev, nsamples) -> tuple[tuple, dict]:
-    """Capture the inputs to the first block of the model. Returns input tenser X and a dict of kwargs (e.g., attention_mask) to pass to the block."""
+def capture_block_inputs(model: nn.Module, adapter: OPTModelAdapter, dataloader, dev, nsamples, act_device=None) -> tuple[tuple, dict]:
+    """Capture the inputs to the first block of the model. Returns input tenser X and a dict of kwargs (e.g., attention_mask) to pass to the block.
+    act_device: where to keep X (default: dev). Use "cpu" for models whose activations don't fit next to a block
+    on the GPU (from Ahmed's run_gptq_c4_big.py)."""
     blocks = adapter.blocks(model)
     if not blocks:
         raise ValueError("Model has no blocks to capture inputs from.")
@@ -192,7 +195,7 @@ def capture_block_inputs(model: nn.Module, adapter: OPTModelAdapter, dataloader,
 
     dtype = next(iter(model.parameters())).dtype
     inps = torch.zeros(
-        (nsamples, model.seqlen, model.config.hidden_size), dtype=dtype, device=dev
+        (nsamples, model.seqlen, model.config.hidden_size), dtype=dtype, device=act_device or dev
     )
     cache = {'i': 0}
     captured_kwargs = {}
@@ -227,15 +230,18 @@ def capture_block_inputs(model: nn.Module, adapter: OPTModelAdapter, dataloader,
 
     return (inps, captured_kwargs)
 
-def run_block(block: nn.Module, inps: torch.Tensor, outs: torch.Tensor, kwargs: dict) -> torch.Tensor:
-    """Run a block of the model on the given inputs and kwargs. Returns a stacked output tensor."""
+def run_block(block: nn.Module, inps: torch.Tensor, outs: torch.Tensor, kwargs: dict, dev=None) -> torch.Tensor:
+    """Run a block of the model on the given inputs and kwargs. Returns a stacked output tensor.
+    If inps/outs live on the CPU, each sample is copied to dev (the block's device) and the result back."""
     for i in range(inps.shape[0]):
-        outs[i] = block(inps[i].unsqueeze(0), **kwargs)[0]
+        outs[i] = block(inps[i].unsqueeze(0).to(dev or inps.device), **kwargs)[0]
     return outs
 
 @torch.no_grad()
-def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMethod, dataloader, dev, cfg: QuantConfig) -> dict[str, QuantizedWeight]:
-    """Quantize all linear layers in the model using the specified quantization configuration. Returns a dict of QuantizedWeight."""
+def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMethod, dataloader, dev, cfg: QuantConfig, act_device=None) -> dict[str, QuantizedWeight]:
+    """Quantize all linear layers in the model using the specified quantization configuration. Returns a dict of QuantizedWeight.
+    act_device: where to keep the calibration activations (default: dev; "cpu" saves 2 x nsamples x seqlen x hidden
+    fp16 of VRAM at the cost of one host<->device copy per sample per pass)."""
     
     use_cache = model.config.use_cache
     model.config.use_cache = False
@@ -243,7 +249,7 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
 
     inps, kwargs = None, None
     if method.needs_calibration:
-        inps, kwargs = capture_block_inputs(model, adapter, dataloader, dev, method.calibration_samples)  # the generic Catcher
+        inps, kwargs = capture_block_inputs(model, adapter, dataloader, dev, method.calibration_samples, act_device)  # the generic Catcher
 
     outs = torch.zeros_like(inps) if inps is not None else None
 
@@ -266,7 +272,7 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
                 handles.append(linear_layers[name].register_forward_hook(add_batch(name)))
             # YHB: run the forward pass of the layer for all calibration data
             # YHB: the forward hook will be called for each sub layer, and the input data will be added to the LayerQuantizer object
-            outs = run_block(block, inps, outs, kwargs)
+            outs = run_block(block, inps, outs, kwargs, dev)
             for h in handles:
                 h.remove()
 
@@ -285,7 +291,7 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
             results[f'model.decoder.layers.{i}.{name}'] = quantized_weight.to('cpu') # TODO: remove magic string
 
         # YHB: rerun the block for all samples with the quantized weights, and collect the output for the next layer
-        outs = run_block(block, inps, outs, kwargs) if method.needs_calibration else None
+        outs = run_block(block, inps, outs, kwargs, dev) if method.needs_calibration else None
         blocks[i] = block.cpu()
         del block
         del layer_quantizers
@@ -294,6 +300,11 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
         inps, outs = outs, inps
 
     model.config.use_cache = use_cache
+    # The Catcher closure keeps `inps` alive (local class -> ref cycle) until the next gc,
+    # which would pin ~nsamples*seqlen*hidden fp16 on the GPU during eval (1.3 GB for 2.7b).
+    del inps, outs, kwargs
+    gc.collect()
+    torch.cuda.empty_cache()
 
     return results
 

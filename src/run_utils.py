@@ -13,7 +13,7 @@ import time
 import torch
 
 from data_c4 import DEFAULT_ROOT, get_c4_eval, get_c4_train_eval, get_tokenizer, hf_cache_dir
-from eval_ppl import evaluate_ppl
+from eval_ppl import evaluate_ppl, evaluate_ppl_sequential
 from opt_model_utils import OPTModelAdapter, get_opt
 from quant_common import (
     QuantConfig, quantize_model, make_quant4_model_from_quantized_weights, save_quant_info_to_json,
@@ -68,6 +68,11 @@ def add_common_cli_args(p):
     p.add_argument("--out", default="results/quant_c4_ppl.csv", help="CSV, appended per run (with --eval)")
     p.add_argument("--output-dir", default="output", help="one sub-folder per run: checkpoint + info JSON")
     p.add_argument("--cache-dir", default=DEFAULT_ROOT)
+    # From Ahmed's run_gptq_c4_big.py, for models whose activations/weights don't fit on the GPU:
+    p.add_argument("--offload-acts", action="store_true",
+                   help="keep calibration activations in CPU memory (saves 2 x nsamples x seqlen x hidden fp16 of VRAM)")
+    p.add_argument("--sequential-eval", action="store_true",
+                   help="evaluate block by block; the model never sits on the GPU as a whole")
 
 
 def run_dir_name(model_name, method_name, cfg, act_order=False):
@@ -82,12 +87,16 @@ def load_c4(tokenizer, seqlen, nsamples_train, nsamples_eval, seed, cache_dir, t
     return train_ids, val_ids
 
 
-def eval_rows(model, splits, seqlen, device, base_row):
-    """Run evaluate_ppl on each (split, ids); return one CSV row per split."""
+def eval_rows(model, splits, seqlen, device, base_row, sequential=False):
+    """Run evaluate_ppl (or evaluate_ppl_sequential) on each (split, ids); return one CSV row per split.
+    Whole-model eval moves the model to device; sequential eval leaves it on the CPU."""
+    if not sequential:
+        model.to(device)
     rows = []
     for split, ids in splits:
         t1 = time.time()
-        ppl = evaluate_ppl(model, ids, seqlen, device)
+        ppl = (evaluate_ppl_sequential(model, ids, seqlen, device) if sequential
+               else evaluate_ppl(model, ids, seqlen, device))
         rows.append(dict(base_row, split=split, nwindows=ids.numel() // seqlen,
                          ppl=round(ppl, 4), eval_seconds=round(time.time() - t1, 1)))
     return rows
@@ -131,7 +140,8 @@ def run_quantization(args, method_name, make_method, needs_calibration, act_orde
                 adapter = OPTModelAdapter()
                 torch.cuda.synchronize()
                 t0 = time.time()
-                qweights = quantize_model(model, adapter, make_method(cfg), calib, dev, cfg)
+                qweights = quantize_model(model, adapter, make_method(cfg), calib, dev, cfg,
+                                          act_device="cpu" if args.offload_acts else None)
                 torch.cuda.synchronize()
                 quant_s = time.time() - t0
 
@@ -142,17 +152,17 @@ def run_quantization(args, method_name, make_method, needs_calibration, act_orde
                 ckpt = os.path.join(run_dir, "model.pt")
                 torch.save(model.state_dict(), ckpt)
                 info = dict(seqlen=seqlen, nsamples_train=args.nsamples_train, seed=args.seed,
-                            act_order=act_order, **(extra_info or {}))
+                            act_order=act_order, offload_acts=args.offload_acts, **(extra_info or {}))
                 save_quant_info_to_json(method_name, name, cfg, ckpt, quant_s,
                                         os.path.join(run_dir, "info.json"), extra=info)
                 print(f"{name} w{wbits}: quantized in {quant_s:.1f}s, saved to {run_dir}", flush=True)
 
             if args.eval:
-                model.to(dev)
                 base = dict(model=name, method=method_name if wbits < 16 else "FP16", params=params,
                             wbits=wbits, sym=args.sym, groupsize=args.groupsize, act_order=act_order,
                             quant_seconds=round(quant_s, 1))
-                rows = eval_rows(model, [("train", train_ids), ("val", val_ids)], seqlen, dev, base)
+                rows = eval_rows(model, [("train", train_ids), ("val", val_ids)], seqlen, dev, base,
+                                 sequential=args.sequential_eval)
                 append_csv_rows(args.out, rows)
                 ppls = {r["split"]: r["ppl"] for r in rows}
                 summary.append((name, wbits, ppls["train"], ppls["val"]))
