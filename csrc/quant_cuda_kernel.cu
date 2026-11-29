@@ -396,6 +396,20 @@ __global__ void __launch_bounds__(GPTQ_V1_BLOCK_THREAD_COUNT) gptq_quant_4bit_ke
                     float new_weight = old_weight - err_val * h_inv_val;
                     batch_weight[threadIdx.y][threadIdx.x] = new_weight;
                 }
+
+                // This got slower than the upper version, leaving it here for reference.
+                // Step 2: update rest columns of the current batch using all threads in the block
+                // a thread is assigned to cells spaced by block_thread_count in the rest of the batch, so that all threads
+                // in a 1024 block are used for 1024 sequential cells of the right slice view of the batch
+                /*int batch_rest_cols = GPTQ_LAZY_BATCH_SIZE - i - 1;
+                int rest_values_to_update = batch_rest_cols * GPTQ_V1_ROWS_PER_BLOCK;
+                for (int idx_in_rest_slice = block_thread_idx; idx_in_rest_slice < rest_values_to_update; idx_in_rest_slice += block_thread_count)
+                {
+                    int cur_update_row = idx_in_rest_slice / batch_rest_cols;
+                    int cur_update_col_in_batch = i + 1 + idx_in_rest_slice % batch_rest_cols;
+                    batch_weight[cur_update_row][cur_update_col_in_batch] -= batch_err[cur_update_row][i] *
+                        batch_h_inv[batch_h_inv_idx(i, cur_update_col_in_batch)];
+                }*/
             }
             __syncthreads();
         }
