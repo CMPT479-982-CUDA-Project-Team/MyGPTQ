@@ -102,10 +102,13 @@ def eval_rows(model, splits, seqlen, device, base_row, sequential=False):
     return rows
 
 
-def run_quantization(args, method_name, make_method, needs_calibration, act_order=False, extra_info=None):
+def run_quantization(args, method_name, make_method, needs_calibration, act_order=False, extra_info=None,
+                     csv_method_name=None):
     """Quantize every (model, bits) pair, save each run, and optionally evaluate.
 
     make_method(cfg) -> QuantMethod. extra_info: method options to record in the info JSON.
+    csv_method_name: label for the CSV "method" column (default: method_name); the run folder and info JSON
+    always use method_name.
     TODO: how about just take a QuantMethod instance as argument?
     """
     models = [resolve_model_name(m) for m in args.models]
@@ -158,7 +161,7 @@ def run_quantization(args, method_name, make_method, needs_calibration, act_orde
                 print(f"{name} w{wbits}: quantized in {quant_s:.1f}s, saved to {run_dir}", flush=True)
 
             if args.eval:
-                base = dict(model=name, method=method_name if wbits < 16 else "FP16", params=params,
+                base = dict(model=name, method=(csv_method_name or method_name) if wbits < 16 else "FP16", params=params,
                             wbits=wbits, sym=args.sym, groupsize=args.groupsize, act_order=act_order,
                             quant_seconds=round(quant_s, 1))
                 rows = eval_rows(model, [("train", train_ids), ("val", val_ids)], seqlen, dev, base,

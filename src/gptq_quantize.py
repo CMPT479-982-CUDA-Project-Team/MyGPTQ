@@ -69,6 +69,8 @@ import quant_cuda
 
 class GPTQLayerQuantizerCUDA_V0(LayerQuantizer):
     """GPTQ quantization method for a linear layer."""
+    kernel_version = "v0" # calls quant_cuda.gptq_quant_4bit_{kernel_version}[_groups]
+
     def __init__(self, cfg: QuantConfig, layer: nn.Linear, percdamp=0.01, blocksize=128, act_order=False):
         super().__init__(cfg)
         # TODO: have standalone hessian accumulation instead of using a GPTQ object
@@ -107,9 +109,19 @@ class GPTQLayerQuantizerCUDA_V0(LayerQuantizer):
         H = torch.cholesky_inverse(H)
         Hinv = torch.linalg.cholesky(H, upper=True).contiguous()
 
-        q_code = quant_cuda.gptq_quant_4bit_v0(W, quantizer.scale.contiguous(), quantizer.zero.contiguous(), Hinv)
-        g_idx = torch.zeros(self.gptq.cols, dtype=torch.long, device=W.device)
-        return QuantizedWeight(codes=q_code, scale=quantizer.scale, zero=quantizer.zero, g_idx=g_idx)
+        if self.cfg.group_size == -1:
+            gptq_quant_4bit = getattr(quant_cuda, f"gptq_quant_4bit_{self.kernel_version}")
+            q_code = gptq_quant_4bit(W, quantizer.scale.contiguous(), quantizer.zero.contiguous(), Hinv)
+            scale, zero = quantizer.scale, quantizer.zero
+            g_idx = torch.zeros(self.gptq.cols, dtype=torch.long, device=W.device)
+        else:
+            # the kernel fits each group's grid itself (on the error-compensated weights, like gptq_core),
+            # so quantizer above is unused here. Groups must line up with the kernel's lazy batches (128 columns).
+            assert self.cfg.group_size == 128, f"CUDA {self.kernel_version} kernel only supports --groupsize 128"
+            gptq_quant_4bit_groups = getattr(quant_cuda, f"gptq_quant_4bit_{self.kernel_version}_groups")
+            q_code, scale, zero = gptq_quant_4bit_groups(W, Hinv, self.cfg.sym) # scale/zero: [rows, n_groups]
+            g_idx = torch.arange(self.gptq.cols, device=W.device) // self.cfg.group_size
+        return QuantizedWeight(codes=q_code, scale=scale, zero=zero, g_idx=g_idx)
 
 class GPTQQuantMethodCUDA_V0(QuantMethod):
     """GPTQ quantization method for a model."""
@@ -123,6 +135,15 @@ class GPTQQuantMethodCUDA_V0(QuantMethod):
 
     def for_layer(self, cfg: QuantConfig, layer: nn.Linear) -> LayerQuantizer:
         return GPTQLayerQuantizerCUDA_V0(cfg, layer, self.percdamp, self.blocksize, self.act_order)
+
+class GPTQLayerQuantizerCUDA_V1(GPTQLayerQuantizerCUDA_V0):
+    """Same as CUDA_V0, with the v1 kernel (2d blocks, shared memory)."""
+    kernel_version = "v1"
+
+class GPTQQuantMethodCUDA_V1(GPTQQuantMethodCUDA_V0):
+    """GPTQ quantization method for a model, with the v1 kernel."""
+    def for_layer(self, cfg: QuantConfig, layer: nn.Linear) -> LayerQuantizer:
+        return GPTQLayerQuantizerCUDA_V1(cfg, layer, self.percdamp, self.blocksize, self.act_order)
 
 
 if __name__ == "__main__":
@@ -140,7 +161,7 @@ if __name__ == "__main__":
     p.add_argument("--act-order", action="store_true", help="quantize columns by decreasing diag(H)")
     p.add_argument("--percdamp", type=float, default=0.01)
     p.add_argument("--blocksize", type=int, default=128)
-    p.add_argument("--method", type=str, default="torch", choices=["cuda_v0", "torch"], help="quantization method")
+    p.add_argument("--method", type=str, default="torch", choices=["cuda_v0", "cuda_v1", "torch"], help="quantization method")
     args = p.parse_args()
     method_name = ""
 
@@ -148,14 +169,21 @@ if __name__ == "__main__":
         method_name = "GPTQ_CUDA_V0"
         make_method = lambda cfg: GPTQQuantMethodCUDA_V0(cfg, nsamples=args.nsamples_train, percdamp=args.percdamp,
                                                         blocksize=args.blocksize, act_order=args.act_order)
+    elif args.method == "cuda_v1":
+        method_name = "GPTQ_CUDA_V1"
+        make_method = lambda cfg: GPTQQuantMethodCUDA_V1(cfg, nsamples=args.nsamples_train, percdamp=args.percdamp,
+                                                        blocksize=args.blocksize, act_order=args.act_order)
     else:
         method_name = "GPTQ_TORCH"
         make_method = lambda cfg: GPTQQuantMethod(cfg, nsamples=args.nsamples_train, percdamp=args.percdamp,
                                                     blocksize=args.blocksize, act_order=args.act_order)
+    # suffix only in the CSV label; the run folder name already ends in _g{groupsize}
+    csv_method_name = method_name + ("_NO_GROUP" if args.groupsize == -1 else f"_G{args.groupsize}")
 
     run_quantization(
-        args, "GPTQ",
+        args, method_name,
         make_method=make_method,
         needs_calibration=True, act_order=args.act_order,
         extra_info=dict(percdamp=args.percdamp, blocksize=args.blocksize),
+        csv_method_name=csv_method_name,
     )
