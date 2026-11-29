@@ -115,7 +115,7 @@ class GPTQLayerQuantizerCUDA_V0(LayerQuantizer):
             # the kernel fits each group's grid itself (on the error-compensated weights, like gptq_core),
             # so quantizer above is unused here. Groups must line up with the kernel's lazy batches (128 columns).
             assert self.cfg.group_size == 128, "CUDA v0 kernel only supports --groupsize 128"
-            q_code, scale, zero = quant_cuda.gptq_quant_4bit_v0_groups(W, Hinv) # scale/zero: [rows, n_groups]
+            q_code, scale, zero = quant_cuda.gptq_quant_4bit_v0_groups(W, Hinv, self.cfg.sym) # scale/zero: [rows, n_groups]
             g_idx = torch.arange(self.gptq.cols, device=W.device) // self.cfg.group_size
         return QuantizedWeight(codes=q_code, scale=scale, zero=zero, g_idx=g_idx)
 

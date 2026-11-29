@@ -6,7 +6,7 @@
 void unpack_4bit_cuda(const torch::Tensor& packed, torch::Tensor& out);
 void gptq_quant_4bit_cuda_v0(float* weight, float* scales,
                              float* zeros, const float* h_inv, float* err, uint8_t* qweight, int* counter,
-                             int64_t n_rows, int64_t n_cols, bool enable_groups);
+                             int64_t n_rows, int64_t n_cols, bool enable_groups, bool symmetric);
 
 // must match GPTQ_LAZY_BATCH_SIZE in quant_cuda_kernel.cu (err holds one batch of errors per row)
 #define GPTQ_LAZY_BATCH_SIZE 128
@@ -55,15 +55,16 @@ torch::Tensor gptq_quant_4bit_v0(const torch::Tensor& weight, const torch::Tenso
   gptq_quant_4bit_cuda_v0(weight_copy.data_ptr<float>(), const_cast<float*>(scales.data_ptr<float>()),
                           const_cast<float*>(zeros.data_ptr<float>()), h_inv.data_ptr<float>(), err.data_ptr<float>(),
                           qweight.data_ptr<uint8_t>(), nullptr /* counter: not used by the kernel anymore */,
-                          n_rows, n_cols, false);
+                          n_rows, n_cols, false, false /* symmetric: already in the given scales/zeros */);
   return qweight;
 }
 
 // GPTQ with groups of GPTQ_LAZY_BATCH_SIZE (128) columns, no act-order (permute W/H in Python for that).
 // The kernel fits each group's grid itself, at the start of the group, on the error-compensated weights.
 // Returns (qweight [rows, cols] uint8, scales [rows, n_groups] fp32, zeros [rows, n_groups] fp32).
-// weight, h_inv: same as gptq_quant_4bit_v0
-std::vector<torch::Tensor> gptq_quant_4bit_v0_groups(const torch::Tensor& weight, const torch::Tensor& h_inv) {
+// weight, h_inv: same as gptq_quant_4bit_v0; sym: symmetric grids (zero point fixed at 8)
+std::vector<torch::Tensor> gptq_quant_4bit_v0_groups(const torch::Tensor& weight, const torch::Tensor& h_inv,
+                                                     bool sym) {
   CHECK_INPUT(weight);
   CHECK_INPUT(h_inv);
 
@@ -81,7 +82,7 @@ std::vector<torch::Tensor> gptq_quant_4bit_v0_groups(const torch::Tensor& weight
 
   gptq_quant_4bit_cuda_v0(weight_copy.data_ptr<float>(), scales.data_ptr<float>(), zeros.data_ptr<float>(),
                           h_inv.data_ptr<float>(), err.data_ptr<float>(), qweight.data_ptr<uint8_t>(),
-                          nullptr /* counter: not used by the kernel anymore */, n_rows, n_cols, true);
+                          nullptr /* counter: not used by the kernel anymore */, n_rows, n_cols, true, sym);
   return {qweight, scales, zeros};
 }
 
@@ -89,5 +90,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("unpack_4bit", &unpack_4bit, "Unpack 4-bit codes [rows, cols/2] -> [rows, cols] (uint8, CUDA)");
   m.def("gptq_quant_4bit_v0", &gptq_quant_4bit_v0, "GPTQ quantization (v0) (float32, CUDA)");
   m.def("gptq_quant_4bit_v0_groups", &gptq_quant_4bit_v0_groups,
-        "GPTQ quantization (v0) with groups of 128 columns -> (qweight, scales, zeros) (float32, CUDA)");
+        "GPTQ quantization (v0) with groups of 128 columns -> (qweight, scales, zeros) (float32, CUDA)",
+        py::arg("weight"), py::arg("h_inv"), py::arg("sym") = false);
 }

@@ -35,9 +35,8 @@ __device__ __forceinline__ float clamp(float x, float minVal, float maxVal)
 }
 
 // first GPTQ quantization kernel, output unpacked weights
-// WARNING: --sym is ignored for now; group size must be GPTQ_LAZY_BATCH_SIZE (128) when groups are enabled
+// group size must be GPTQ_LAZY_BATCH_SIZE (128) when groups are enabled
 // always use 1d block size 128 (= GPTQ_LAZY_BATCH_SIZE, so the group reduction has one value per thread)
-// TODO: consider symmetric quantization
 #define GPTQ_BLOCK_SIZE 128
 #define GPTQ_LAZY_BATCH_SIZE 128
 #define MAXQ_4BIT 15.0f
@@ -84,11 +83,13 @@ __device__ __forceinline__ void block_reduce_min_max(float& min_val, float& max_
 
 // enable_groups = false: scales and zeros are inputs, [n_rows] (one grid per row, from Quantizer.find_params)
 // enable_groups = true: scales and zeros are outputs, [n_rows, gptq_batch_phase_count] (one grid per 128 columns),
-//                       fitted at the start of each batch like gptq_core (asymmetric min-max)
+//                       fitted at the start of each batch like gptq_core.Quantizer.find_params
+// symmetric: only used by the group grid fitting (enable_groups = true). Without groups, symmetric grids
+//            come from Quantizer(bits, sym=True) in Python and need nothing special in the kernel.
 template <bool enable_groups>
 __global__ void gptq_quant_4bit_kernel_v0(float* weight, float* scales,
                                           float* zeros, const float* h_inv, float* err, uint8_t* qweight, int* counter,
-                                          int64_t n_rows, int64_t n_cols/*, int64_t n_cols_per_group*/)
+                                          int64_t n_rows, int64_t n_cols, bool symmetric/*, int64_t n_cols_per_group*/)
 {
     int gptq_batch_phase_count = (n_cols + GPTQ_LAZY_BATCH_SIZE - 1) / GPTQ_LAZY_BATCH_SIZE;
     int target_row = blockIdx.x;
@@ -108,16 +109,26 @@ __global__ void gptq_quant_4bit_kernel_v0(float* weight, float* scales,
             block_reduce_min_max(batch_min, batch_max);
             if (threadIdx.x == 0)
             {
-                // same as gptq_core.Quantizer.find_params (asymmetric)
+                // same as gptq_core.Quantizer.find_params
                 float x_min = fminf(batch_min, 0.0f);
                 float x_max = fmaxf(batch_max, 0.0f);
+                if (symmetric)
+                {
+                    // range symmetric around 0
+                    x_max = fmaxf(fabsf(x_min), x_max);
+                    if (x_min < 0.0f)
+                        x_min = -x_max;
+                }
                 if (x_min == 0.0f && x_max == 0.0f)
                 {
                     x_min = -1.0f;
                     x_max = 1.0f;
                 }
-                float scale = __fdiv_rn(x_max - x_min, MAXQ_4BIT);
-                float zero = rintf(__fdiv_rn(-x_min, scale));
+                // PyTorch computes tensor / scalar as tensor * (1 / scalar), so do the same to get bit-identical
+                // scales (matters for symmetric grids: the extreme weight lands exactly on the -7.5 rounding tie)
+                float scale = __fmul_rn(x_max - x_min, 1.0f / MAXQ_4BIT);
+                // symmetric: zero point fixed at the middle code, (maxq + 1) / 2
+                float zero = symmetric ? (MAXQ_4BIT + 1.0f) / 2.0f : rintf(__fdiv_rn(-x_min, scale));
                 // only thread 0 uses them (Step 1), so no sync is needed before reading them back
                 scales[grid_idx] = scale;
                 zeros[grid_idx] = zero;
@@ -189,7 +200,7 @@ __global__ void gptq_quant_4bit_kernel_v0(float* weight, float* scales,
 
 void gptq_quant_4bit_cuda_v0(float* weight, float* scales,
                          float* zeros, const float* h_inv, float* err, uint8_t* qweight, int* counter,
-                         int64_t n_rows, int64_t n_cols, bool enable_groups)
+                         int64_t n_rows, int64_t n_cols, bool enable_groups, bool symmetric)
 {
     //const at::cuda::OptionalCUDAGuard guard(at::device_of(weight));
     if (n_rows == 0 || n_cols == 0) return;
@@ -198,9 +209,9 @@ void gptq_quant_4bit_cuda_v0(float* weight, float* scales,
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     if (enable_groups)
         gptq_quant_4bit_kernel_v0<true><<<grid_dim, block_dim, 0, stream>>>(weight, scales, zeros, h_inv, err, qweight, counter,
-                                                                            n_rows, n_cols);
+                                                                            n_rows, n_cols, symmetric);
     else
         gptq_quant_4bit_kernel_v0<false><<<grid_dim, block_dim, 0, stream>>>(weight, scales, zeros, h_inv, err, qweight, counter,
-                                                                             n_rows, n_cols);
+                                                                             n_rows, n_cols, symmetric);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
