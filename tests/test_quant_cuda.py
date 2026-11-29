@@ -41,7 +41,11 @@ def gptq_hinv(H: torch.Tensor, percdamp: float = 0.01) -> torch.Tensor:
     return torch.linalg.cholesky(H, upper=True).contiguous()  # upper=True returns a transposed view
 
 
-def test_gptq_quant_4bit_v0():
+GPTQ_VERSIONS = ["v0", "v1"]  # quant_cuda.gptq_quant_4bit_{version} / gptq_quant_4bit_{version}_groups
+
+
+def test_gptq_quant_4bit(version):
+    gptq_quant_4bit = getattr(quant_cuda, f"gptq_quant_4bit_{version}")
     torch.manual_seed(0)
     # odd sizes cover partial row tiles and a partial last batch
     for (rows, cols, nsamples), sym in [(shape, sym) for sym in (False, True)
@@ -60,7 +64,7 @@ def test_gptq_quant_4bit_v0():
         ref_codes = to_codes(gptq.Q, QuantParams(scale, zero), 15)
 
         W_in = W.clone()
-        codes = quant_cuda.gptq_quant_4bit_v0(W, scale.contiguous(), zero.contiguous(), gptq_hinv(H))
+        codes = gptq_quant_4bit(W, scale.contiguous(), zero.contiguous(), gptq_hinv(H))
         assert torch.equal(W, W_in), "kernel must not modify its input weight"
 
         match = (codes == ref_codes).float().mean().item()
@@ -73,10 +77,11 @@ def test_gptq_quant_4bit_v0():
         # fp32 summation order differs, so a few codes near a rounding boundary may flip
         assert match > 0.999, f"too many code mismatches at {rows}x{cols}"
         assert abs(e_cuda - e_ref) / e_ref < 1e-3, f"objective differs from reference at {rows}x{cols}"
-    print("test_gptq_quant_4bit_v0: OK")
+    print(f"test_gptq_quant_4bit_{version}: OK")
 
 
-def test_gptq_quant_4bit_v0_groups():
+def test_gptq_quant_4bit_groups(version):
+    gptq_quant_4bit_groups = getattr(quant_cuda, f"gptq_quant_4bit_{version}_groups")
     torch.manual_seed(0)
     group_size = 128  # the kernel's only supported group size (= lazy batch size)
     # 200 columns: the last group is partial (72 columns)
@@ -97,7 +102,7 @@ def test_gptq_quant_4bit_v0_groups():
         ref_codes = to_codes(gptq.Q, QuantParams(ref_scale[:, g_idx], ref_zero[:, g_idx]), 15)
 
         W_in = W.clone()
-        codes, scale, zero = quant_cuda.gptq_quant_4bit_v0_groups(W, gptq_hinv(H), sym)
+        codes, scale, zero = gptq_quant_4bit_groups(W, gptq_hinv(H), sym)
         assert torch.equal(W, W_in), "kernel must not modify its input weight"
         assert scale.shape == ref_scale.shape and zero.shape == ref_zero.shape
 
@@ -128,11 +133,12 @@ def test_gptq_quant_4bit_v0_groups():
         assert scale_rel < 1e-4, f"scales differ from reference at {rows}x{cols}"
         assert zero_match == 1.0, f"zeros differ from reference at {rows}x{cols}"
         assert abs(e_cuda - e_ref) / e_ref < 1e-3, f"objective differs from reference at {rows}x{cols}"
-    print("test_gptq_quant_4bit_v0_groups: OK")
+    print(f"test_gptq_quant_4bit_{version}_groups: OK")
 
 
 if __name__ == "__main__":
     assert torch.cuda.is_available(), "CUDA GPU required"
     test_unpack_4bit()
-    test_gptq_quant_4bit_v0()
-    test_gptq_quant_4bit_v0_groups()
+    for version in GPTQ_VERSIONS:
+        test_gptq_quant_4bit(version)
+        test_gptq_quant_4bit_groups(version)
