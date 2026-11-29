@@ -223,8 +223,9 @@ void gptq_quant_4bit_cuda_v0(float* weight, float* scales,
 
 // 2d block: blockDim.x = GPTQ_LAZY_BATCH_SIZE threads per row (one batch column per thread, like v0),
 //           blockDim.y = GPTQ_V1_ROWS_PER_BLOCK rows per block.
-// 4 rows -> 512 threads per block, so 3 blocks fit on one SM (1536 threads max on sm_120)
-#define GPTQ_V1_ROWS_PER_BLOCK 4
+// 8 rows -> 1024 threads per block. Step 3 reuses every h_inv load for all 8 rows (register tiling).
+#define GPTQ_V1_ROWS_PER_BLOCK 8
+#define GPTQ_V1_BLOCK_THREAD_COUNT (GPTQ_LAZY_BATCH_SIZE * GPTQ_V1_ROWS_PER_BLOCK)
 
 static_assert(GPTQ_LAZY_BATCH_SIZE % WARP_SIZE == 0, "a warp must not span two rows of the block");
 
@@ -273,8 +274,10 @@ __device__ __forceinline__ void block_row_reduce_min_max(float& min_val, float& 
 //                       fitted at the start of each batch like gptq_core.Quantizer.find_params
 // symmetric: only used by the group grid fitting (enable_groups = true). Without groups, symmetric grids
 //            come from Quantizer(bits, sym=True) in Python and need nothing special in the kernel.
+// __launch_bounds__: required for 1024-thread blocks, it keeps the compiler at <= 64 registers per thread
+// (65536 registers per SM), otherwise the launch can fail with "too many resources requested"
 template <bool enable_groups>
-__global__ void gptq_quant_4bit_kernel_v1(float* weight, float* scales,
+__global__ void __launch_bounds__(GPTQ_V1_BLOCK_THREAD_COUNT) gptq_quant_4bit_kernel_v1(float* weight, float* scales,
                                           float* zeros, const float* h_inv, uint8_t* qweight, int* counter,
                                           int64_t n_rows, int64_t n_cols, bool symmetric/*, int64_t n_cols_per_group*/)
 {
@@ -398,22 +401,30 @@ __global__ void gptq_quant_4bit_kernel_v1(float* weight, float* scales,
         }
         // Step 3: update all remaining weights (columns to the right of the current batch), in global memory.
         // The batch weights in shared memory are not written back: they are quantized already, nothing reads them again.
-        if (target_row < n_rows)
+        // Register tiling: the whole block works on columns (flat thread index), and each thread updates its column
+        // for all GPTQ_V1_ROWS_PER_BLOCK rows of the block, so every h_inv load is reused for all rows.
+        int block_row_start = blockIdx.x * blockDim.y;
+        int block_row_count = min(static_cast<int64_t>(GPTQ_V1_ROWS_PER_BLOCK), n_rows - block_row_start); // last block may be partial
+        for (int cur_update_col = batch_col_start + GPTQ_LAZY_BATCH_SIZE + block_thread_idx; cur_update_col < n_cols; cur_update_col += block_thread_count)
         {
-            for (int cur_update_col = batch_col_start + GPTQ_LAZY_BATCH_SIZE + threadIdx.x; cur_update_col < n_cols; cur_update_col += blockDim.x)
+            // need to mult(dot product) row (block_row_start + row) of err and
+            // col (cur_update_col - batch_col_start - GPTQ_LAZY_BATCH_SIZE) of slice h_inv[batch_col_start:(batch_col_start+GPTQ_LAZY_BATCH_SIZE), (batch_col_start+GPTQ_LAZY_BATCH_SIZE):n_cols]
+            float dot_product[GPTQ_V1_ROWS_PER_BLOCK] = {}; // one accumulator per row, in registers
+            for (int k = 0; k < GPTQ_LAZY_BATCH_SIZE; ++k)
             {
-                int weight_elem_idx = n_cols * target_row + cur_update_col;
-                float old_weight = weight[weight_elem_idx];
-                // need to mult(dot product) row target_row of err and 
-                // col (cur_update_col - batch_col_start - GPTQ_LAZY_BATCH_SIZE) of slice h_inv[batch_col_start:(batch_col_start+GPTQ_LAZY_BATCH_SIZE), (batch_col_start+GPTQ_LAZY_BATCH_SIZE):n_cols]
-                float dot_product = 0.0;
-                for (int k = 0; k < GPTQ_LAZY_BATCH_SIZE; ++k)
+                float h_inv_val = h_inv[n_cols * (batch_col_start + k) + cur_update_col]; // loaded once, coalesced
+#pragma unroll
+                for (int row = 0; row < GPTQ_V1_ROWS_PER_BLOCK; ++row)
                 {
-                    float err_val = batch_err[threadIdx.y][k]; // same address for the whole row -> broadcast
-                    float h_inv_val = h_inv[n_cols * (batch_col_start + k) + cur_update_col];
-                    dot_product += err_val * h_inv_val;
+                    float err_val = batch_err[row][k]; // same address for all threads -> broadcast
+                    dot_product[row] += err_val * h_inv_val;
                 }
-                float new_weight = old_weight - dot_product;
+            }
+            for (int row = 0; row < block_row_count; ++row)
+            {
+                int weight_elem_idx = n_cols * (block_row_start + row) + cur_update_col;
+                float old_weight = weight[weight_elem_idx];
+                float new_weight = old_weight - dot_product[row];
                 weight[weight_elem_idx] = new_weight;
             }
         }
