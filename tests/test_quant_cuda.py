@@ -75,7 +75,58 @@ def test_gptq_quant_4bit_v0():
     print("test_gptq_quant_4bit_v0: OK")
 
 
+def test_gptq_quant_4bit_v0_groups():
+    torch.manual_seed(0)
+    group_size = 128  # the kernel's only supported group size (= lazy batch size)
+    # 200 columns: the last group is partial (72 columns)
+    for rows, cols, nsamples in [(13, 200, 512), (768, 768, 2048), (1024, 4096, 4096)]:
+        layer = torch.nn.Linear(cols, rows, bias=False, device="cuda")
+        X = torch.randn(nsamples, cols, device="cuda")
+        X[:, ::7] *= 4  # uneven feature scales, like real activations
+        W = layer.weight.data.clone()
+
+        gptq = GPTQ(layer)
+        gptq.add_batch(X.unsqueeze(0))
+        H = gptq.H.clone()
+        gptq.quantize(Quantizer(4), groupsize=group_size)  # reference (blocksize 128, groups of 128)
+        ref_scale = torch.cat([s for s, _ in gptq.group_params], dim=1)  # [rows, n_groups]
+        ref_zero = torch.cat([z for _, z in gptq.group_params], dim=1)
+        g_idx = torch.arange(cols, device="cuda") // group_size
+        ref_codes = to_codes(gptq.Q, QuantParams(ref_scale[:, g_idx], ref_zero[:, g_idx]), 15)
+
+        W_in = W.clone()
+        codes, scale, zero = quant_cuda.gptq_quant_4bit_v0_groups(W, gptq_hinv(H))
+        assert torch.equal(W, W_in), "kernel must not modify its input weight"
+        assert scale.shape == ref_scale.shape and zero.shape == ref_zero.shape
+
+        match = (codes == ref_codes).float().mean().item()
+        # Grids are fitted on the error-compensated weights. After a code flips (fp32 rounding boundary), the
+        # rest of that row legitimately diverges, and so do its later grids. So compare grids strictly only
+        # for groups fitted before the row's first code mismatch, and require most groups to match overall.
+        mismatch = codes != ref_codes
+        first_mismatch_col = torch.where(mismatch.any(1), mismatch.int().argmax(1), cols)  # [rows]
+        group_start_col = torch.arange(scale.shape[1], device="cuda") * group_size
+        before_flip = group_start_col[None, :] <= first_mismatch_col[:, None]  # [rows, n_groups]
+        scale_rel_all = (scale - ref_scale).abs() / ref_scale
+        scale_rel = scale_rel_all[before_flip].max().item()
+        zero_match = (zero == ref_zero)[before_flip].float().mean().item()
+        groups_match = (scale_rel_all < 1e-4).float().mean().item()
+        deq = scale[:, g_idx] * (codes.float() - zero[:, g_idx])
+        err = lambda Q: ((Q - W) @ X.t()).pow(2).sum().item()  # GPTQ objective ||(W - Q) X||^2
+        e_ref, e_cuda = err(gptq.Q), err(deq)
+        print(f"  {rows}x{cols} g{group_size}: codes match {match:.5f}, groups match {groups_match:.5f}, "
+              f"before first flip: max scale rel diff {scale_rel:.2e}, zeros match {zero_match:.5f}, "
+              f"objective cuda {e_cuda:.4g} / ref {e_ref:.4g}")
+        assert match > 0.999, f"too many code mismatches at {rows}x{cols}"
+        assert scale_rel < 1e-4, f"scales differ from reference at {rows}x{cols}"
+        assert zero_match == 1.0, f"zeros differ from reference at {rows}x{cols}"
+        assert groups_match > 0.99, f"too many grids differ from reference at {rows}x{cols}"
+        assert abs(e_cuda - e_ref) / e_ref < 1e-3, f"objective differs from reference at {rows}x{cols}"
+    print("test_gptq_quant_4bit_v0_groups: OK")
+
+
 if __name__ == "__main__":
     assert torch.cuda.is_available(), "CUDA GPU required"
     test_unpack_4bit()
     test_gptq_quant_4bit_v0()
+    test_gptq_quant_4bit_v0_groups()

@@ -48,7 +48,7 @@ class QuantizedWeight:
     codes: torch.Tensor           # [rows, cols] uint8
     scale: torch.Tensor           # [rows, n_groups]
     zero: torch.Tensor            # [rows, n_groups]
-    g_idx: torch.Tensor  # [cols] group index of each column (handles act-order - what does this mean?)
+    g_idx: torch.Tensor  # [cols] group index of each column (handles act-order - quantize most significant columns first)
 
     def to(self, device) -> "QuantizedWeight":
         return QuantizedWeight(codes=self.codes.to(device), scale=self.scale.to(device),

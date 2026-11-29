@@ -107,9 +107,17 @@ class GPTQLayerQuantizerCUDA_V0(LayerQuantizer):
         H = torch.cholesky_inverse(H)
         Hinv = torch.linalg.cholesky(H, upper=True).contiguous()
 
-        q_code = quant_cuda.gptq_quant_4bit_v0(W, quantizer.scale.contiguous(), quantizer.zero.contiguous(), Hinv)
-        g_idx = torch.zeros(self.gptq.cols, dtype=torch.long, device=W.device)
-        return QuantizedWeight(codes=q_code, scale=quantizer.scale, zero=quantizer.zero, g_idx=g_idx)
+        if self.cfg.group_size == -1:
+            q_code = quant_cuda.gptq_quant_4bit_v0(W, quantizer.scale.contiguous(), quantizer.zero.contiguous(), Hinv)
+            scale, zero = quantizer.scale, quantizer.zero
+            g_idx = torch.zeros(self.gptq.cols, dtype=torch.long, device=W.device)
+        else:
+            # the kernel fits each group's grid itself (on the error-compensated weights, like gptq_core),
+            # so quantizer above is unused here. Groups must line up with the kernel's lazy batches (128 columns).
+            assert self.cfg.group_size == 128, "CUDA v0 kernel only supports --groupsize 128"
+            q_code, scale, zero = quant_cuda.gptq_quant_4bit_v0_groups(W, Hinv) # scale/zero: [rows, n_groups]
+            g_idx = torch.arange(self.gptq.cols, device=W.device) // self.cfg.group_size
+        return QuantizedWeight(codes=q_code, scale=scale, zero=zero, g_idx=g_idx)
 
 class GPTQQuantMethodCUDA_V0(QuantMethod):
     """GPTQ quantization method for a model."""
@@ -152,10 +160,13 @@ if __name__ == "__main__":
         method_name = "GPTQ_TORCH"
         make_method = lambda cfg: GPTQQuantMethod(cfg, nsamples=args.nsamples_train, percdamp=args.percdamp,
                                                     blocksize=args.blocksize, act_order=args.act_order)
+    # suffix only in the CSV label; the run folder name already ends in _g{groupsize}
+    csv_method_name = method_name + ("_NO_GROUP" if args.groupsize == -1 else f"_G{args.groupsize}")
 
     run_quantization(
-        args, "GPTQ",
+        args, method_name,
         make_method=make_method,
         needs_calibration=True, act_order=args.act_order,
         extra_info=dict(percdamp=args.percdamp, blocksize=args.blocksize),
+        csv_method_name=csv_method_name,
     )

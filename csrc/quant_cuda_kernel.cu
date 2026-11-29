@@ -35,15 +35,59 @@ __device__ __forceinline__ float clamp(float x, float minVal, float maxVal)
 }
 
 // first GPTQ quantization kernel, output unpacked weights
-// WARNING: --group_size and --sym are ignored for now
-// always use 1d block size 1024
+// WARNING: --sym is ignored for now; group size must be GPTQ_LAZY_BATCH_SIZE (128) when groups are enabled
+// always use 1d block size 128 (= GPTQ_LAZY_BATCH_SIZE, so the group reduction has one value per thread)
 // TODO: consider symmetric quantization
-#define GPTQ_BLOCK_SIZE 1024
+#define GPTQ_BLOCK_SIZE 128
 #define GPTQ_LAZY_BATCH_SIZE 128
-#define MAXQ_4BIT 15.0
+#define MAXQ_4BIT 15.0f
+#define WARP_SIZE 32
 
-__global__ void gptq_quant_4bit_kernel_v0(float* weight, const float* scales,
-                                          const float* zeros, const float* h_inv, float* err, uint8_t* qweight, int* counter,
+static_assert(GPTQ_BLOCK_SIZE == GPTQ_LAZY_BATCH_SIZE, "group reduction assumes one batch column per thread");
+
+// min and max over a warp, result valid at lane 0
+__device__ __forceinline__ void warp_reduce_min_max(float& min_val, float& max_val)
+{
+    for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2)
+    {
+        min_val = fminf(min_val, __shfl_down_sync(0xffffffff, min_val, offset));
+        max_val = fmaxf(max_val, __shfl_down_sync(0xffffffff, max_val, offset));
+    }
+}
+
+// min and max over the whole block (GPTQ_BLOCK_SIZE threads), result valid at thread 0
+// must be called by all threads of the block (contains __syncthreads)
+__device__ __forceinline__ void block_reduce_min_max(float& min_val, float& max_val)
+{
+    constexpr int warp_count = GPTQ_BLOCK_SIZE / WARP_SIZE;
+    __shared__ float warp_min[warp_count];
+    __shared__ float warp_max[warp_count];
+    int lane = threadIdx.x % WARP_SIZE;
+    int warp_id = threadIdx.x / WARP_SIZE;
+    // step 1: reduce inside each warp
+    warp_reduce_min_max(min_val, max_val);
+    if (lane == 0)
+    {
+        warp_min[warp_id] = min_val;
+        warp_max[warp_id] = max_val;
+    }
+    __syncthreads();
+    // step 2: the first warp reduces the per-warp results
+    if (warp_id == 0)
+    {
+        // 0 is a neutral padding value here because the quantization range always includes 0
+        min_val = lane < warp_count ? warp_min[lane] : 0.0f;
+        max_val = lane < warp_count ? warp_max[lane] : 0.0f;
+        warp_reduce_min_max(min_val, max_val);
+    }
+}
+
+// enable_groups = false: scales and zeros are inputs, [n_rows] (one grid per row, from Quantizer.find_params)
+// enable_groups = true: scales and zeros are outputs, [n_rows, gptq_batch_phase_count] (one grid per 128 columns),
+//                       fitted at the start of each batch like gptq_core (asymmetric min-max)
+template <bool enable_groups>
+__global__ void gptq_quant_4bit_kernel_v0(float* weight, float* scales,
+                                          float* zeros, const float* h_inv, float* err, uint8_t* qweight, int* counter,
                                           int64_t n_rows, int64_t n_cols/*, int64_t n_cols_per_group*/)
 {
     int gptq_batch_phase_count = (n_cols + GPTQ_LAZY_BATCH_SIZE - 1) / GPTQ_LAZY_BATCH_SIZE;
@@ -51,6 +95,34 @@ __global__ void gptq_quant_4bit_kernel_v0(float* weight, const float* scales,
     for (int batch_phase = 0; batch_phase < gptq_batch_phase_count; batch_phase++)
     {
         int batch_col_start = batch_phase * GPTQ_LAZY_BATCH_SIZE;
+        // index of the quantization grid used by this batch
+        int grid_idx = enable_groups ? gptq_batch_phase_count * target_row + batch_phase : target_row;
+        if constexpr (enable_groups)
+        {
+            // Step 0: fit the quantization grid of the current group (= batch), one batch column per thread.
+            // The weights already include the lazy updates of all previous batches, same as gptq_core.
+            int cur_fit_col = batch_col_start + threadIdx.x;
+            // columns past n_cols (last partial group) use 0, which doesn't change the range (it always includes 0)
+            float batch_min = cur_fit_col < n_cols ? weight[n_cols * target_row + cur_fit_col] : 0.0f;
+            float batch_max = batch_min;
+            block_reduce_min_max(batch_min, batch_max);
+            if (threadIdx.x == 0)
+            {
+                // same as gptq_core.Quantizer.find_params (asymmetric)
+                float x_min = fminf(batch_min, 0.0f);
+                float x_max = fmaxf(batch_max, 0.0f);
+                if (x_min == 0.0f && x_max == 0.0f)
+                {
+                    x_min = -1.0f;
+                    x_max = 1.0f;
+                }
+                float scale = __fdiv_rn(x_max - x_min, MAXQ_4BIT);
+                float zero = rintf(__fdiv_rn(-x_min, scale));
+                // only thread 0 uses them (Step 1), so no sync is needed before reading them back
+                scales[grid_idx] = scale;
+                zeros[grid_idx] = zero;
+            }
+        }
         for (int i = 0; i < GPTQ_LAZY_BATCH_SIZE; ++i)
         {
             int cur_q_col = batch_col_start + i;
@@ -63,8 +135,8 @@ __global__ void gptq_quant_4bit_kernel_v0(float* weight, const float* scales,
                     int q_elem_idx = n_cols * target_row + cur_q_col;
                     float unquantized = weight[q_elem_idx];
                     // quantize column
-                    float scale = scales[target_row];
-                    float zero = zeros[target_row];
+                    float scale = scales[grid_idx];
+                    float zero = zeros[grid_idx];
                     float quantized = clamp(rintf(__fdiv_rn(unquantized, scale)) + zero, 0.0f, MAXQ_4BIT);
                     qweight[q_elem_idx] = static_cast<uint8_t>(quantized);
                     // quantization error
@@ -115,16 +187,20 @@ __global__ void gptq_quant_4bit_kernel_v0(float* weight, const float* scales,
     }
 }
 
-void gptq_quant_4bit_cuda_v0(float* weight, const float* scales,
-                         const float* zeros, const float* h_inv, float* err, uint8_t* qweight, int* counter,
-                         int64_t n_rows, int64_t n_cols)
+void gptq_quant_4bit_cuda_v0(float* weight, float* scales,
+                         float* zeros, const float* h_inv, float* err, uint8_t* qweight, int* counter,
+                         int64_t n_rows, int64_t n_cols, bool enable_groups)
 {
     //const at::cuda::OptionalCUDAGuard guard(at::device_of(weight));
     if (n_rows == 0 || n_cols == 0) return;
     dim3 block_dim(GPTQ_BLOCK_SIZE, 1, 1);
     dim3 grid_dim(n_rows, 1, 1); // one block per row, each block handles all columns in batches of GPTQ_LAZY_BATCH_SIZE
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    gptq_quant_4bit_kernel_v0<<<grid_dim, block_dim, 0, stream>>>(weight, scales, zeros, h_inv, err, qweight, counter,
-                                                              n_rows, n_cols);
+    if (enable_groups)
+        gptq_quant_4bit_kernel_v0<true><<<grid_dim, block_dim, 0, stream>>>(weight, scales, zeros, h_inv, err, qweight, counter,
+                                                                            n_rows, n_cols);
+    else
+        gptq_quant_4bit_kernel_v0<false><<<grid_dim, block_dim, 0, stream>>>(weight, scales, zeros, h_inv, err, qweight, counter,
+                                                                             n_rows, n_cols);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
