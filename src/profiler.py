@@ -39,11 +39,14 @@ class Profiler:
         self.nvtx = nvtx and self.use_cuda
         self.stack = []   # open events: (name, cpu_start, gpu_start_event)
         self.events = []  # closed events: dicts, gpu times filled in later by _resolve_gpu_times()
-        self.cpu_origin = time.perf_counter()
         self.gpu_origin = None
         if self.enabled and self.use_cuda:
             self.gpu_origin = torch.cuda.Event(enable_timing=True)
             self.gpu_origin.record()
+            # wait until the origin event has run on the GPU (this may also initialize CUDA), then read the CPU
+            # clock, so both tracks start at the same moment
+            torch.cuda.synchronize()
+        self.cpu_origin = time.perf_counter()
 
     def begin_event(self, name):
         if not self.enabled:
@@ -75,6 +78,7 @@ class Profiler:
             path="/".join([e[0] for e in self.stack] + [name]),
             depth=len(self.stack),
             cpu_start_ms=(cpu_start - self.cpu_origin) * 1e3,
+            cpu_end_ms=(cpu_end - self.cpu_origin) * 1e3,
             cpu_ms=(cpu_end - cpu_start) * 1e3,
             gpu_start_event=gpu_start,
             gpu_end_event=gpu_end,
@@ -96,7 +100,10 @@ class Profiler:
         for e in self.events:
             if e["gpu_start_event"] is None:
                 continue
+            # elapsed_time() is a float32 in ms (~2 us resolution at 30 s). Measure both trace ends from the origin
+            # so rounding keeps their order and nested slices stay nested; gpu_ms is measured directly (more precise).
             e["gpu_start_ms"] = self.gpu_origin.elapsed_time(e["gpu_start_event"])
+            e["gpu_end_ms"] = self.gpu_origin.elapsed_time(e["gpu_end_event"])
             e["gpu_ms"] = e["gpu_start_event"].elapsed_time(e["gpu_end_event"])
             e["gpu_start_event"] = e["gpu_end_event"] = None  # don't keep many CUDA events alive
 
@@ -133,13 +140,19 @@ class Profiler:
             raise RuntimeError(f"cannot save with open events: {[e[0] for e in self.stack]}")
         stats = self.summary("name")
         trace = []
+
+        def add_slice(name, tid, start_ms, end_ms, args):
+            # Whole microseconds: the viewer turns ts and dur into ns separately, so fractional values can make
+            # a slice overlap the next one by 1 ns (an import error). Rounding the ends keeps touching slices
+            # touching. The precise times are in args.
+            start_us, end_us = round(start_ms * 1e3), round(end_ms * 1e3)
+            trace.append(dict(name=name, ph="X", pid=0, tid=tid, ts=start_us, dur=end_us - start_us, args=args))
+
         for e in self.events:
             args = dict(path=e["path"], cpu_ms=e["cpu_ms"], gpu_ms=e.get("gpu_ms"))
-            trace.append(dict(name=e["name"], ph="X", pid=0, tid="cpu", ts=e["cpu_start_ms"] * 1e3,
-                              dur=e["cpu_ms"] * 1e3, args=args))
+            add_slice(e["name"], "cpu", e["cpu_start_ms"], e["cpu_end_ms"], args)
             if "gpu_ms" in e:
-                trace.append(dict(name=e["name"], ph="X", pid=0, tid="gpu", ts=e["gpu_start_ms"] * 1e3,
-                                  dur=e["gpu_ms"] * 1e3, args=args))
+                add_slice(e["name"], "gpu", e["gpu_start_ms"], e["gpu_end_ms"], args)
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         with open(path, "w") as f:
             json.dump(dict(traceEvents=trace, displayTimeUnit="ms", summary=stats, metadata=metadata or {}), f,

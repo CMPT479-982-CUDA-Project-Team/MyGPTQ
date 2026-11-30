@@ -223,3 +223,5 @@ output/
 
 # tokenized dataset cache (src/data_c4.py)
 cache/
+
+tmp/
