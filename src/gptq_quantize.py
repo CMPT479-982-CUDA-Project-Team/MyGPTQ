@@ -6,6 +6,7 @@ import torch
 import torch.nn as nn
 
 from gptq_core import GPTQ, Quantizer
+from profiler import get_profiler
 from quant_common import (
     QuantConfig, QuantMethod, QuantizedWeight, QuantParams,
     to_codes, LayerQuantizer,
@@ -48,7 +49,9 @@ class GPTQLayerQuantizer(LayerQuantizer):
         self.loss = self.gptq.quantize(Quantizer(self.cfg.bits, self.cfg.sym), self.blocksize,
                                        self.percdamp, self.cfg.group_size, self.act_order)
         print(f'error {self.loss:.4f}')
+        get_profiler().begin_event("build_qweight")
         qw = build_quantized_weight(self.gptq, self.cfg)
+        get_profiler().end_event("build_qweight")
         self.gptq.Q = None # free the fp32 copy
         return qw
 
@@ -87,6 +90,8 @@ class GPTQLayerQuantizerCUDA_V0(LayerQuantizer):
         """Quantize a linear layer using GPTQ. x is the input to the layer."""
         # TODO: Implement the GPTQ quantization logic here
         # TODO: support FP16 input
+        prof = get_profiler()
+        prof.begin_event("hessian_prep")
         W = layer.weight.data.clone().float()
         H = self.gptq.H
         del self.gptq.H # like gptq_core: the Hessian is freed once the local H is replaced by its Cholesky factors below
@@ -105,10 +110,14 @@ class GPTQLayerQuantizerCUDA_V0(LayerQuantizer):
 
         idx = torch.arange(self.gptq.cols, device=W.device)
         H[idx, idx] += self.percdamp * torch.mean(torch.diag(H))
+        prof.end_event("hessian_prep")
+        prof.begin_event("cholesky_inv")
         H = torch.linalg.cholesky(H)
         H = torch.cholesky_inverse(H)
         Hinv = torch.linalg.cholesky(H, upper=True).contiguous()
+        prof.end_event("cholesky_inv")
 
+        prof.begin_event("kernel")
         if self.cfg.group_size == -1:
             gptq_quant_4bit = getattr(quant_cuda, f"gptq_quant_4bit_{self.kernel_version}")
             q_code = gptq_quant_4bit(W, quantizer.scale.contiguous(), quantizer.zero.contiguous(), Hinv)
@@ -121,6 +130,7 @@ class GPTQLayerQuantizerCUDA_V0(LayerQuantizer):
             gptq_quant_4bit_groups = getattr(quant_cuda, f"gptq_quant_4bit_{self.kernel_version}_groups")
             q_code, scale, zero = gptq_quant_4bit_groups(W, Hinv, self.cfg.sym) # scale/zero: [rows, n_groups]
             g_idx = torch.arange(self.gptq.cols, device=W.device) // self.cfg.group_size
+        prof.end_event("kernel")
         return QuantizedWeight(codes=q_code, scale=scale, zero=zero, g_idx=g_idx)
 
 class GPTQQuantMethodCUDA_V0(QuantMethod):
