@@ -15,6 +15,7 @@ import torch
 from data_c4 import DEFAULT_ROOT, get_c4_eval, get_c4_train_eval, get_tokenizer, hf_cache_dir
 from eval_ppl import evaluate_ppl, evaluate_ppl_sequential
 from opt_model_utils import OPTModelAdapter, get_opt
+from profiler import Profiler, set_profiler
 from quant_common import (
     QuantConfig, quantize_model, make_quant4_model_from_quantized_weights, save_quant_info_to_json,
 )
@@ -73,6 +74,9 @@ def add_common_cli_args(p):
                    help="keep calibration activations in CPU memory (saves 2 x nsamples x seqlen x hidden fp16 of VRAM)")
     p.add_argument("--sequential-eval", action="store_true",
                    help="evaluate block by block; the model never sits on the GPU as a whole")
+    p.add_argument("--profile", action="store_true",
+                   help="time the parts of the quantization pipeline; prints a summary and saves profile.json "
+                        "(Chrome trace, open in ui.perfetto.dev) to the run folder")
 
 
 def run_dir_name(model_name, method_name, cfg, act_order=False):
@@ -141,14 +145,20 @@ def run_quantization(args, method_name, make_method, needs_calibration, act_orde
             if wbits < 16:
                 cfg = QuantConfig(bits=wbits, sym=args.sym, group_size=args.groupsize)
                 adapter = OPTModelAdapter()
+                prof = Profiler(enabled=args.profile)
+                set_profiler(prof)
                 torch.cuda.synchronize()
                 t0 = time.time()
+                prof.begin_event("quantize_model")
                 qweights = quantize_model(model, adapter, make_method(cfg), calib, dev, cfg,
                                           act_device="cpu" if args.offload_acts else None)
+                prof.end_event("quantize_model")
                 torch.cuda.synchronize()
                 quant_s = time.time() - t0
 
+                prof.begin_event("pack")
                 make_quant4_model_from_quantized_weights(model, adapter, qweights, cfg)
+                prof.end_event("pack")
                 del qweights
                 run_dir = os.path.join(args.output_dir, run_dir_name(name, method_name, cfg, act_order))
                 os.makedirs(run_dir, exist_ok=True)
@@ -159,6 +169,13 @@ def run_quantization(args, method_name, make_method, needs_calibration, act_orde
                 save_quant_info_to_json(method_name, name, cfg, ckpt, quant_s,
                                         os.path.join(run_dir, "info.json"), extra=info)
                 print(f"{name} w{wbits}: quantized in {quant_s:.1f}s, saved to {run_dir}", flush=True)
+                if args.profile:
+                    prof.print_summary()
+                    prof.save(os.path.join(run_dir, "profile.json"),
+                              metadata=dict(model=name, method=method_name, bits=wbits, sym=args.sym,
+                                            groupsize=args.groupsize, **info))
+                    print(f"profile saved to {os.path.join(run_dir, 'profile.json')}", flush=True)
+                set_profiler(Profiler(enabled=False))
 
             if args.eval:
                 base = dict(model=name, method=(csv_method_name or method_name) if wbits < 16 else "FP16", params=params,

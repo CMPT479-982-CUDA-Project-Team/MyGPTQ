@@ -9,6 +9,7 @@ import torch.nn.functional as F
 
 from opt_model_utils import OPTModelAdapter, find_layers, create_blank_opt_model
 from gptq_core import Quantizer
+from profiler import get_profiler
 
 @dataclass(frozen=True)
 class QuantConfig:
@@ -247,14 +248,18 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
     model.config.use_cache = False
     blocks = adapter.blocks(model)
 
+    prof = get_profiler()
     inps, kwargs = None, None
     if method.needs_calibration:
+        prof.begin_event("capture_inputs")
         inps, kwargs = capture_block_inputs(model, adapter, dataloader, dev, method.calibration_samples, act_device)  # the generic Catcher
+        prof.end_event("capture_inputs")
 
     outs = torch.zeros_like(inps) if inps is not None else None
 
     results = {} # dict of QuantizedWeight
     for i in range(len(blocks)):
+        prof.begin_event("block")
         block = blocks[i].to(dev)
         linear_layers = adapter.linear_sublayers(block)
         layer_quantizers = {name: method.for_layer(cfg, layer) for name, layer in linear_layers.items()}
@@ -264,7 +269,9 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
             # YHB: hook for adding a batch of input data to the LayerQuantizer objects for this block
             def add_batch(name):
                 def tmp(_, inp, out):
+                    prof.begin_event("add_batch")
                     layer_quantizers[name].add_batch(inp[0].data, out.data)
+                    prof.end_event("add_batch")
                 return tmp
             handles = []
             for name in linear_layers:
@@ -272,7 +279,9 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
                 handles.append(linear_layers[name].register_forward_hook(add_batch(name)))
             # YHB: run the forward pass of the layer for all calibration data
             # YHB: the forward hook will be called for each sub layer, and the input data will be added to the LayerQuantizer object
+            prof.begin_event("calib_forward") # includes the add_batch hooks (Hessian accumulation)
             outs = run_block(block, inps, outs, kwargs, dev)
+            prof.end_event("calib_forward")
             for h in handles:
                 h.remove()
 
@@ -285,17 +294,22 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
             print(i, name)
             print('Quantizing ...')
             layer_quantizer = layer_quantizers[name]
+            prof.begin_event(f"quantize/{name}")
             quantized_weight = layer_quantizer.quantize_layer(linear_layer, inps)
+            prof.end_event(f"quantize/{name}")
             linear_layer.weight.data = quantized_weight.dequantize().to(linear_layer.weight.dtype)
             # keep results on CPU
             results[f'model.decoder.layers.{i}.{name}'] = quantized_weight.to('cpu') # TODO: remove magic string
 
         # YHB: rerun the block for all samples with the quantized weights, and collect the output for the next layer
+        prof.begin_event("requant_forward")
         outs = run_block(block, inps, outs, kwargs, dev) if method.needs_calibration else None
+        prof.end_event("requant_forward")
         blocks[i] = block.cpu()
         del block
         del layer_quantizers
         torch.cuda.empty_cache()
+        prof.end_event("block")
 
         inps, outs = outs, inps
 
