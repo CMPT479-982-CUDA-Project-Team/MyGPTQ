@@ -45,7 +45,8 @@ MyGPTQ/
 │   └── test_qmv.py  # Test the implementation correctness of custom kernels vs pytorch implementaiton
 ├── bench/
 │   ├── bench_kernel.py    
-│   └── bench_model.py   
+│   ├── bench_model.py   
+│   └── engine.py  # our OPT decode loop: with static KV cache, v2_orig linears with fused relu/residual
 └── third_party/
     └── gptq_orig/ # unmodified sources of the original GPTQ CUDA kernels
 ```

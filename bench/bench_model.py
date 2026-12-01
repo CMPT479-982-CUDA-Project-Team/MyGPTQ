@@ -64,9 +64,10 @@ class MyQ3LinearV2Orig(OrigQ3Linear):
         super().__init__(ql)                                   # same repacking as OrigQ3Linear
         self.bias = ql.bias.half()                             # v2_orig reads the bias as half
 
-    def forward(self, x):
-        out = torch.empty(self.mat.shape[1], device="cuda", dtype=torch.half)   # no launch, v2_orig overwrites it
-        quant_cuda.qmv_v2_orig(x.reshape(-1), self.mat, out, self.scales, self.zeros, self.bias, WORKSPACE, COUNTER)
+    def forward(self, x, out=None, relu=False, residual=False):
+        if out is None:   # with residual=True, out must already hold h: the kernel does out += x W + b
+            out = torch.empty(self.mat.shape[1], device="cuda", dtype=torch.half)   # no launch, v2_orig overwrites it
+        quant_cuda.qmv_v2_orig(x.reshape(-1), self.mat, out, self.scales, self.zeros, self.bias, WORKSPACE, COUNTER, relu=relu, residual=residual)
         return out.view(*x.shape[:-1], -1)
 
 def swap_layers(model, cls):

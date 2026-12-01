@@ -253,7 +253,7 @@ void qmv_v2(torch::Tensor vec, torch::Tensor mat, torch::Tensor out, torch::Tens
 __global__ void qmv_v2_orig_kernel(const half2* __restrict__ vec, const int* __restrict__ mat, __half* __restrict__ out,
                               const float* __restrict__ scales, const float* __restrict__ zeros,
                               const __half* __restrict__ bias, float* __restrict__ workspace, int* __restrict__ counter,
-                              int N, int k_per_block) {
+                              int N, int k_per_block, bool relu, bool residual) {
   int col = blockIdx.y * blockDim.x + threadIdx.x;   // blockIdx.y = column tile, blockIdx.x = K slice (as in orig)
   __shared__ half2 blockvec[512];                    // this slice's inputs as pairs, k_per_block <= 1024
   __shared__ half2 deq2[64][32];                     // every 6-bit pattern (2 codes) as a half2, one copy per lane
@@ -311,18 +311,23 @@ __global__ void qmv_v2_orig_kernel(const half2* __restrict__ vec, const int* __r
   __syncthreads();
 
   if (is_last) {
-    float sum = atomicExch(&workspace[col], 0.0f);
-    out[col] = __float2half(sum + __half2float(bias[col]));
+    float sum = atomicExch(&workspace[col], 0.0f) + __half2float(bias[col]);
+    if (relu)
+      sum = fmaxf(sum, 0.0f);                        // after fc1
+    if (residual)
+      sum += __half2float(out[col]);                 // out is h, so h = h + (x W + b)
+    out[col] = __float2half(sum);
   }
+
   if (is_last && threadIdx.x == 0)
     counter[blockIdx.y] = 0;
 }
 
 void qmv_v2_orig(torch::Tensor vec, torch::Tensor mat, torch::Tensor out, torch::Tensor scales, torch::Tensor zeros,
-            torch::Tensor bias, torch::Tensor workspace, torch::Tensor counter, int threads, int k_per_block) {
+            torch::Tensor bias, torch::Tensor workspace, torch::Tensor counter, int threads, int k_per_block, bool relu, bool residual) {
   int K = vec.numel(); int N = mat.size(1);
   dim3 grid(K / k_per_block, N / threads);
   qmv_v2_orig_kernel<<<grid, threads>>>((const half2*)vec.data_ptr(), (const int*)mat.data_ptr(), (__half*)out.data_ptr(),
       (const float*)scales.data_ptr(), (const float*)zeros.data_ptr(), (const __half*)bias.data_ptr(),
-      (float*)workspace.data_ptr(), (int*)counter.data_ptr(), N, k_per_block);
+      (float*)workspace.data_ptr(), (int*)counter.data_ptr(), N, k_per_block, relu, residual);
 }
