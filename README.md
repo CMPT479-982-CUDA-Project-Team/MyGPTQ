@@ -71,3 +71,76 @@ python src/run_c4_ppl.py                                       # 125m, 350m, 1.3
 python src/run_c4_ppl.py --models 125m 1.3b                    # pick sizes
 python src/run_c4_ppl.py --models 125m --nsamples-eval 4 --nsamples-train 4   # smoke test
 ```
+
+
+# Inference Kernels
+
+```
+MyGPTQ/
+├── csrc/
+│   └── qmv_kernel.cu  # our 3-bit quantized matrix-vector kernel
+├── src/
+│   ├── gptq_orig_kernel.py # builds the original GPTQ 3-bit kernel (vecquant3matmul_faster) as the baseline
+│   ├── inference_testing_commons.py  # random test layers, and pack3 (the kernel's 3-bit layout ) 
+│   └── quant_pack.py # loads a simple-gptq-v1 checkpoint (safetensors + quant_config.json) into QuantLinear layers [To be changed to match current saving mechanism]
+├── tests/
+│   └── test_qmv.py  # Test the implementation correctness of custom kernels vs pytorch implementaiton
+├── bench/
+│   ├── bench_kernel.py    
+│   ├── bench_model.py   
+│   └── engine.py  # our OPT decode loop: with static KV cache, v2_orig linears with fused relu/residual
+└── third_party/
+    └── gptq_orig/ # unmodified sources of the original GPTQ CUDA kernels
+```
+
+## Running the tests and benchmarks
+
+
+**1. Correctness test**
+
+```bash
+python tests/test_qmv.py
+```
+
+Runs the kernels on the four OPT-6.7B layer shapes (4096→4096, 4096→12288, 4096→16384, 16384→4096) and prints the relative error against an fp64 reference. 
+
+**2. Kernel benchmark**
+
+```bash
+python bench/bench_kernel.py
+```
+
+For each layer shape, prints the median time (µs), the achieved bandwidth (GB/s) and its share of the GPU's peak bandwidth.
+
+**3. Model benchmark**
+
+```bash
+python bench/bench_model.py
+```
+
+Loads the 3-bit OPT-6.7B, replaces its quantized layers with ones that call the kernel
+
+## Adding a new inference kernel
+
+Example: adding `qmv_v2`. Every kernel takes the same inputs:
+
+**1. Write the kernel and its launcher in [csrc/qmv_kernel.cu](csrc/qmv_kernel.cu)**
+- Look at `qmv_v0` and `qmv_v0_kernel`
+
+**2. Bind it in [csrc/quant_cuda.cpp](csrc/quant_cuda.cpp)**
+
+Add the declaration under 
+`// ---- 3-bit qmv launchers ----` and an `m.def` under `// 3-bit qmv`:
+
+**3. Rebuild**
+
+```bash
+python setup_cuda.py build_ext --inplace
+```
+
+**4. Register it in [tests/test_qmv.py](tests/test_qmv.py) and [bench/bench_kernel.py](bench/bench_kernel.py)**
+
+Add it to `KERNELS` in both files. If its arguments differ from v0's (`..., threads`), add a branch where the kernel is called, as `v1` has for `--kpb`:
+
+**5. (Optional) Use it in the model benchmark**
+In [bench/bench_model.py](bench/bench_model.py), subclass 

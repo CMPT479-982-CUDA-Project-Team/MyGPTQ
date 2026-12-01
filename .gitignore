@@ -225,3 +225,9 @@ output/
 cache/
 
 tmp/
+
+# external checkpoints and other large local resources
+resources/
+
+# local notes (not shared)
+.my_copy_notes.md
