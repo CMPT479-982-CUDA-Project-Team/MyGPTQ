@@ -1,10 +1,10 @@
-# For NVIDIA driver 580 / CUDA 13.0 toolkit
-# Install with uv (see docs/environment.md):
+# Legacy pinned requirements (prefer `uv sync --managed-python` with pyproject.toml + uv.lock; see docs/environment.md).
+# If installing directly with uv pip:
 #   uv venv --python 3.12 --managed-python .venv
 #   uv pip install --python .venv -r requirements.txt --index-strategy unsafe-best-match
-# torch must use the cu130 build so it matches the system nvcc 13.0 when building quant_cuda.
---extra-index-url https://download.pytorch.org/whl/cu130
-torch==2.14.1+cu130
+# torch uses cu132 to target the CSIL group machines (RTX 2000 Ada, driver 595 / CUDA 13.2).
+--extra-index-url https://download.pytorch.org/whl/cu132
+torch==2.14.1+cu132
 transformers==5.20.2
 datasets==5.1.0
 huggingface_hub==2.2.0

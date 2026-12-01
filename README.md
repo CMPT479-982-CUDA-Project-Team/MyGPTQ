@@ -12,9 +12,10 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 
 **2. Initialize virtual environment**
 
+Dependencies and Python version (`3.12`) are managed by [pyproject.toml](pyproject.toml) and [uv.lock](uv.lock):
+
 ```bash
-uv venv --python 3.12 --managed-python .venv
-uv pip install --python .venv -r requirements.txt --index-strategy unsafe-best-match
+uv sync --managed-python
 ```
 
 See [docs/environment.md](docs/environment.md) for more information.
@@ -24,16 +25,15 @@ See [docs/environment.md](docs/environment.md) for more information.
 Kernel sources are in `csrc/`. This builds the `quant_cuda` extension into `src/`. Re-run it after editing `csrc/`.
 
 ```bash
-source .venv/bin/activate           # puts ninja on PATH (parallel builds)
-python setup_cuda.py build_ext --inplace
-python tests/test_quant_cuda.py     # checks the kernels against the PyTorch reference
+uv run python setup_cuda.py build_ext --inplace
+uv run python tests/test_quant_cuda.py     # checks the kernels against the PyTorch reference
 ```
 
-By default it builds for the GPU in the current machine. To target other GPUs, set e.g. `TORCH_CUDA_ARCH_LIST="8.6;12.0"`.
+By default it builds for the GPU in the current machine (e.g. `sm_89` on CSIL RTX 2000 Ada). To target other GPUs, set e.g. `TORCH_CUDA_ARCH_LIST="8.9;12.0"`.
 
 # Usage
 
-All commands run from the repo root with the virtual environment active (`source .venv/bin/activate`).
+All commands run from the repo root with the virtual environment active (`source .venv/bin/activate`) or prefixed with `uv run`.
 The models are OPT sizes (`125m`, `350m`, `1.3b`, `2.7b`, or a full HF id). Calibration and evaluation use C4.
 
 ## Quantization

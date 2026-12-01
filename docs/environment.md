@@ -1,25 +1,21 @@
-# Python environment / dependencies (info migrated from experiments on GPTQ original repo)
+# Python environment / dependencies
 
-**Env Manager Decision: use [uv](https://docs.astral.sh/uv/) with a uv-managed Python in a repo-local `.venv`.**
-- It installs to `~/.local/bin` without root, so it should also work in CSIL home directories (**TODO: need to test**).
-- uv-managed CPython ships with `Python.h`, so the extension builds without `python3-dev`.
-- It handles the PyTorch CUDA wheel index. uv creates `.venv/.gitignore`, so the venv stays out of git.
+**Env Manager Decision: use [uv](https://docs.astral.sh/uv/) with `pyproject.toml`, `uv.lock`, and a uv-managed Python 3.12 in a repo-local `.venv`.**
+- Installs to `~/.local/bin` without root (verified on CSIL home directories).
+- uv-managed CPython ships with `Python.h`, so the CUDA extension builds without `python3-dev`.
+- `pyproject.toml` scopes `torch` explicitly to the PyTorch CUDA wheel index (`explicit = true`), so other packages resolve from PyPI without needing `--index-strategy unsafe-best-match`.
+- `.python-version` pins Python `3.12` so `uv sync` always creates a compatible venv.
 
 ```bash
 curl -LsSf https://astral.sh/uv/install.sh | sh
-uv venv --python 3.12 --managed-python .venv
-uv pip install --python .venv -r requirements.txt --index-strategy unsafe-best-match
+uv sync --managed-python
 ```
 
-`--index-strategy unsafe-best-match` is required: without it uv refuses to mix packages from the PyTorch
-index and PyPI, and resolution fails.
+Run commands with `uv run python ...` (which automatically puts `.venv/bin`, including `ninja`, on `PATH`) or after `source .venv/bin/activate`.
 
-Pinned versions (`requirements.txt`): torch 2.14.1+cu130, transformers 5.20.2, datasets 5.1.0,
-huggingface_hub 2.2.0, plus accelerate, sentencepiece, protobuf, numpy, ninja and setuptools.
+**Target environment (`torch==2.14.1+cu132`):**
+- **Group target (CSIL, RTX 2000 Ada / `sm_89`):** driver `595.91` (CUDA 13.2), system `nvcc` `13.3`. `cu132` matches CSIL's driver CUDA version and builds cleanly with `nvcc 13.3` (PyTorch's `cpp_extension` only requires a CUDA major-version match, so `13.3` vs `13.2` only emits a benign minor-mismatch warning).
+- **Note for older drivers (e.g. driver 580 / CUDA 13.0):** `cu132` requires a driver supporting CUDA 13.2+. On driver 580 machines, either update the NVIDIA driver or switch the index/pin in `pyproject.toml` to `cu130`.
 
-**Why `cu130` and not the newer `cu132` torch wheel:** the extension is compiled with the system `nvcc`
-(13.0), and torch's C++ extension builder requires the CUDA major/minor version to match the toolkit
-torch was built with. The driver (580) also only advertises CUDA 13.0.
-
-Disk footprint: `.venv` 5.7 GB, uv cache 5.6 GB (`~/.cache/uv`), HF cache 20 GB after the OPT-6.7B
-download (`~/.cache/huggingface`). On CSIL, set `HF_HOME` to a scratch disk if the home quota is small.
+Disk footprint: `.venv` ~5.7 GB, uv cache ~5.6 GB (`~/.cache/uv`), HF cache ~20 GB after the OPT-6.7B
+download (`~/.cache/huggingface`). On CSIL, set `UV_CACHE_DIR` / `HF_HOME` (or `MYGPTQ_CACHE_ROOT`) to a local scratch disk if the home quota is small.
