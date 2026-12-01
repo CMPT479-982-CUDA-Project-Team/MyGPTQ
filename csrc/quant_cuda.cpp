@@ -19,6 +19,10 @@ void qmv_v0(torch::Tensor vec, torch::Tensor mat, torch::Tensor mul, torch::Tens
             int threads);
 void qmv_v1(torch::Tensor vec, torch::Tensor mat, torch::Tensor mul, torch::Tensor scales, torch::Tensor zeros,
             int threads, int k_per_block);
+void qmv_v2(torch::Tensor vec, torch::Tensor mat, torch::Tensor out, torch::Tensor scales, torch::Tensor zeros,
+            torch::Tensor bias, torch::Tensor workspace, torch::Tensor counter, int threads, int k_per_block);
+void qmv_v2_orig(torch::Tensor vec, torch::Tensor mat, torch::Tensor out, torch::Tensor scales, torch::Tensor zeros,
+                 torch::Tensor bias, torch::Tensor workspace, torch::Tensor counter, int threads, int k_per_block);
 
 // all GPTQ kernel versions share the launcher signature of v1 (v0 through the adapter below)
 using gptq_quant_4bit_launcher = decltype(&gptq_quant_4bit_cuda_v1);
@@ -141,4 +145,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("qmv_v1", &qmv_v1,
         py::arg("vec"), py::arg("mat"), py::arg("mul"), py::arg("scales"), py::arg("zeros"),
         py::arg("threads") = 256, py::arg("k_per_block") = 512);
+  m.def("qmv_v2", &qmv_v2,
+        py::arg("vec"), py::arg("mat"), py::arg("out"), py::arg("scales"), py::arg("zeros"), py::arg("bias"),
+        py::arg("workspace"), py::arg("counter"), py::arg("threads") = 128, py::arg("k_per_block") = 256);
+  m.def("qmv_v2_orig", &qmv_v2_orig, py::arg("vec"), py::arg("mat"), py::arg("out"), py::arg("scales"), py::arg("zeros"),
+        py::arg("bias"), py::arg("workspace"), py::arg("counter"), py::arg("threads") = 256, py::arg("k_per_block") = 512);
 }

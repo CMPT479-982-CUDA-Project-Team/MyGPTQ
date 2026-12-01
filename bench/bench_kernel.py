@@ -18,6 +18,13 @@ for t in 32 64 128 256; do python bench/bench_kernel.py --kernel v0 --threads $t
 
 for t in 32 64 128 256; do for k in 128 256 512; do   python bench/bench_kernel.py --kernel v1 --threads $t --kpb $k; done; done
 
+python bench/bench_kernel.py --kernel v2 --threads 64 --kpb 256
+python bench/bench_kernel.py --kernel v2 --threads 128 --kpb 256
+for k in 128 512 1024; do python bench/bench_kernel.py --kernel v2 --threads 128 --kpb $k; done
+
+for t in 128 256 512 1024; do for k in 256 512 1024; do python bench/bench_kernel.py --kernel v2_orig --threads $t --kpb $k; done; done
+
+
 '''
 
 def time_us(fn, n_iter=200, n_rep=20):
@@ -44,7 +51,11 @@ def main():
     # shapes of the 6.7B model's layers, in (K, N) format
     SHAPES = {"qkvo": (4096, 4096), "qkv": (4096, 12288), "fc1": (4096, 16384), "fc2": (16384, 4096)}
 
-    KERNELS = {"orig": orig.vecquant3matmul_faster, "v0": quant_cuda.qmv_v0, "v1": quant_cuda.qmv_v1}
+    KERNELS = {"orig": orig.vecquant3matmul_faster,
+               "v0": quant_cuda.qmv_v0,
+               "v1": quant_cuda.qmv_v1,
+               "v2": quant_cuda.qmv_v2,
+               "v2_orig": quant_cuda.qmv_v2_orig}
     parser = argparse.ArgumentParser()
     parser.add_argument("--kernel", default="v0", choices=KERNELS)
     parser.add_argument("--threads", type=int, default=256)
@@ -71,6 +82,12 @@ def main():
             us = time_us(lambda i: kernel_fn(x, mats[i % n_copies], y, scales, zeros))
         elif args.kernel == "v1":
             us = time_us(lambda i: kernel_fn(x, mats[i % n_copies], y, scales, zeros, args.threads, args.kpb))
+        elif args.kernel in {"v2", "v2_orig"}:
+            bias = torch.randn(N, device="cuda").half()
+            y= y.half()
+            workspace = torch.zeros(16384, device="cuda")
+            counter = torch.zeros(16384, dtype=torch.int32, device="cuda")
+            us = time_us(lambda i: kernel_fn(x, mats[i % n_copies], y, scales, zeros, bias, workspace, counter, args.threads, args.kpb))
         else:
             us = time_us(lambda i: kernel_fn(x, mats[i % n_copies], y, scales, zeros, args.threads))
         gbs = weight_bytes / us / 1e3

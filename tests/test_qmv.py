@@ -19,7 +19,12 @@ from inference_testing_commons import generate_random_layer, reference, pack3
 
 def main():
     print("Finished building kernels, now testing them...")
-    KERNELS = {"orig": orig.vecquant3matmul_faster, "v0": quant_cuda.qmv_v0, "v1": quant_cuda.qmv_v1}
+    KERNELS = {"orig": orig.vecquant3matmul_faster,
+                "v0": quant_cuda.qmv_v0,
+                "v1": quant_cuda.qmv_v1,
+                "v2": quant_cuda.qmv_v2,
+                "v2_orig": quant_cuda.qmv_v2_orig,
+                }
     parser = argparse.ArgumentParser()
     parser.add_argument("--kernel", default="v0", choices=KERNELS)
     parser.add_argument("--threads", type=int, default=256)
@@ -36,6 +41,14 @@ def main():
             kernel_fn(x, mat, y, scales, zeros)
         elif args.kernel == "v1":
             kernel_fn(x, mat, y, scales, zeros, args.threads, args.kpb)
+        elif args.kernel in {"v2", "v2_orig"}:
+            bias = torch.randn(N, device="cuda").half()
+            y= y.half()
+            workspace = torch.zeros(16384, device="cuda")
+            counter = torch.zeros(16384, dtype=torch.int32, device="cuda")
+            kernel_fn(x, mat, y, scales, zeros, bias, workspace, counter, args.threads, args.kpb)
+            ref += bias
+
         else:
             kernel_fn(x, mat, y, scales, zeros, args.threads)
         err = ((y - ref).abs().max() / ref.abs().max()).item()

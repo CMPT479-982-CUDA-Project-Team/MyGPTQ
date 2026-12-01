@@ -2,11 +2,13 @@ import os, sys, time
 import numpy as np
 import torch
 import torch.nn as nn
+import argparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "src"))
 
 from quant_pack import QuantLinear, load_quantized, unpack_codes
+import quant_cuda
 from gptq_orig_kernel import orig
 from inference_testing_commons import pack3
 
@@ -31,13 +33,47 @@ class OrigQ3Linear(nn.Module):
         orig.vecquant3matmul_faster(x.reshape(-1).half(), self.mat, y, self.scales, self.zeros)
         return y.to(x.dtype).reshape(*x.shape[:-1], -1)
 
+WORKSPACE = torch.zeros(16384, device="cuda")
+COUNTER = torch.zeros(16384, dtype=torch.int32, device="cuda")
 
-def swap_layers(model):
+
+class MyQ3LinearV1(OrigQ3Linear):
+    """A linear layer on my v1 kernel: same path as orig (copy bias, kernel adds into it, cast), my matvec."""
+
+    def forward(self, x):
+        y = self.bias.clone()                                              # y = bias (float), the kernel adds into it
+        quant_cuda.qmv_v1(x.reshape(-1), self.mat, y, self.scales, self.zeros)   # y += x @ W, default threads / k_per_block
+        return y.to(x.dtype).reshape(*x.shape[:-1], -1)                    # cast to half
+
+class MyQ3Linear(OrigQ3Linear):
+    """A linear layer on my v2 kernel: half in, half out, bias inside, one launch."""
+
+    def __init__(self, ql):
+        super().__init__(ql)                                   # same repacking as OrigQ3Linear
+        self.bias = ql.bias.half()                             # v2 reads the bias as half
+
+    def forward(self, x):
+        out = torch.empty(self.mat.shape[1], device="cuda", dtype=torch.half)   # no launch, v2 overwrites it
+        quant_cuda.qmv_v2(x.reshape(-1), self.mat, out, self.scales, self.zeros, self.bias, WORKSPACE, COUNTER)
+        return out.view(*x.shape[:-1], -1)
+
+class MyQ3LinearV2Orig(OrigQ3Linear):
+    """A linear layer on my v2_orig kernel: half in, half out, bias inside, one launch."""
+
+    def __init__(self, ql):
+        super().__init__(ql)                                   # same repacking as OrigQ3Linear
+        self.bias = ql.bias.half()                             # v2_orig reads the bias as half
+
+    def forward(self, x):
+        out = torch.empty(self.mat.shape[1], device="cuda", dtype=torch.half)   # no launch, v2_orig overwrites it
+        quant_cuda.qmv_v2_orig(x.reshape(-1), self.mat, out, self.scales, self.zeros, self.bias, WORKSPACE, COUNTER)
+        return out.view(*x.shape[:-1], -1)
+
+def swap_layers(model, cls):
     for name, m in list(model.named_modules()):
         if isinstance(m, QuantLinear):
             parent, child = name.rsplit(".", 1)
-            setattr(model.get_submodule(parent), child, OrigQ3Linear(m))
-
+            setattr(model.get_submodule(parent), child, cls(m))
 
 @torch.no_grad()
 def decode(model, ids):
@@ -56,9 +92,17 @@ def decode(model, ids):
 
 
 def main():
+    LAYERS = {"orig": OrigQ3Linear,
+            "adjLinear": MyQ3Linear,
+            "adjLinearV1": MyQ3LinearV1,
+            "adjLinearV2Orig": MyQ3LinearV2Orig}
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--layer", default="adjLinear", choices=LAYERS)
+    args = parser.parse_args()
+
     ids = torch.load(TOKENS, weights_only=True)[:, :128].cuda()
     model = load_quantized(MODEL_DIR, "cuda")
-    swap_layers(model)
+    swap_layers(model, LAYERS[args.layer])
     torch.cuda.empty_cache()
 
     decode(model, ids[:, :8]) # warm-up
