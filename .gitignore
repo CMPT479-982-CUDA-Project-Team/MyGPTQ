@@ -223,3 +223,10 @@ output/
 
 # tokenized dataset cache (src/data_c4.py)
 cache/
+
+# external checkpoints and other large local resources
+resources/
+
+# local notes (not shared)
+.my_copy_notes.md
+.gitignore
