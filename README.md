@@ -76,3 +76,28 @@ python bench/bench_model.py
 ```
 
 Loads the 3-bit OPT-6.7B, replaces its quantized layers with ones that call the kernel
+
+## Adding a new inference kernel
+
+Example: adding `qmv_v2`. Every kernel takes the same inputs:
+
+**1. Write the kernel and its launcher in [csrc/qmv_kernel.cu](csrc/qmv_kernel.cu)**
+- Look at `qmv_v0` and `qmv_v0_kernel`
+
+**2. Bind it in [csrc/quant_cuda.cpp](csrc/quant_cuda.cpp)**
+
+Add the declaration under 
+`// ---- 3-bit qmv launchers ----` and an `m.def` under `// 3-bit qmv`:
+
+**3. Rebuild**
+
+```bash
+python setup_cuda.py build_ext --inplace
+```
+
+**4. Register it in [tests/test_qmv.py](tests/test_qmv.py) and [bench/bench_kernel.py](bench/bench_kernel.py)**
+
+Add it to `KERNELS` in both files. If its arguments differ from v0's (`..., threads`), add a branch where the kernel is called, as `v1` has for `--kpb`:
+
+**5. (Optional) Use it in the model benchmark**
+In [bench/bench_model.py](bench/bench_model.py), subclass 
