@@ -12,6 +12,7 @@ import time
 
 import torch
 
+from benchmarkutils import QuantizationTracker, TimingCSV
 from data_c4 import DEFAULT_ROOT, get_c4_eval, get_c4_train_eval, get_tokenizer, hf_cache_dir
 from eval_ppl import evaluate_ppl, evaluate_ppl_sequential
 from opt_model_utils import OPTModelAdapter, get_opt
@@ -88,6 +89,11 @@ def add_common_cli_args(p):
     p.add_argument("--profile", action="store_true",
                    help="time the parts of the quantization pipeline; prints a summary and saves profile.json "
                         "(Chrome trace, open in ui.perfetto.dev) to the run folder")
+    p.add_argument("--timing-csv", default="results/quant_timing.csv",
+                   help="CSV appended per quantization run with timing, VRAM/CPU memory, and profile metrics "
+                        "(pass empty string to disable)")
+    p.add_argument("--memory-interval", type=float, default=0.1,
+                   help="VRAM/CPU memory sampling interval in seconds during quantization")
 
 
 def run_dir_name(model_name, method_name, cfg, act_order=False):
@@ -131,6 +137,8 @@ def run_quantization(args, method_name, make_method, needs_calibration, act_orde
     seqlen = args.seqlen
     dev = torch.device(args.device)
     torch.manual_seed(args.seed)
+    timing_csv = TimingCSV(args.timing_csv) if getattr(args, "timing_csv", None) else None
+    mem_interval = getattr(args, "memory_interval", 0.1)
 
     # OPT sizes share one tokenizer, so load it and the token tensors once.
     tokenizer = get_tokenizer(models[0], args.cache_dir)
@@ -154,38 +162,80 @@ def run_quantization(args, method_name, make_method, needs_calibration, act_orde
             params = sum(t.numel() for t in model.parameters())
 
             quant_s = 0.0
+            timing_row = None
             if wbits < 16:
                 cfg = QuantConfig(bits=wbits, sym=args.sym, group_size=args.groupsize)
                 adapter = OPTModelAdapter()
                 prof = Profiler(enabled=args.profile)
                 set_profiler(prof)
-                torch.cuda.synchronize()
-                t0 = time.time()
-                prof.begin_event("quantize_model")
                 # pack=True: each block's linear layers become QuantizedLinearLayerPacked4 as soon as the block is done
                 # (keeps host RAM low for big models), so quant_s includes the packing
-                quantize_model(model, adapter, make_method(cfg), calib, dev, cfg,
-                               act_device="cpu" if args.offload_acts else None, pack=True)
-                prof.end_event("quantize_model")
-                torch.cuda.synchronize()
-                quant_s = time.time() - t0
+                if dev.type == "cuda":
+                    with QuantizationTracker(dev, mem_interval) as tracker:
+                        prof.begin_event("quantize_model")
+                        quantize_model(model, adapter, make_method(cfg), calib, dev, cfg,
+                                       act_device="cpu" if args.offload_acts else None, pack=True)
+                        prof.end_event("quantize_model")
+                    quant_s = tracker.elapsed_seconds
+                    mem_metrics = tracker.metrics
+                else:
+                    t0 = time.perf_counter()
+                    prof.begin_event("quantize_model")
+                    quantize_model(model, adapter, make_method(cfg), calib, dev, cfg,
+                                   act_device="cpu" if args.offload_acts else None, pack=True)
+                    prof.end_event("quantize_model")
+                    quant_s = time.perf_counter() - t0
+                    mem_metrics = {}
 
                 run_dir = os.path.join(args.output_dir, run_dir_name(name, method_name, cfg, act_order))
                 os.makedirs(run_dir, exist_ok=True)
                 ckpt = os.path.join(run_dir, "model.pt")
                 torch.save(model.state_dict(), ckpt)
                 info = dict(seqlen=seqlen, nsamples_train=args.nsamples_train, seed=args.seed,
-                            act_order=act_order, offload_acts=args.offload_acts, **(extra_info or {}))
+                            act_order=act_order, offload_acts=args.offload_acts,
+                            torch_version=torch.__version__, **(extra_info or {}), **mem_metrics)
                 save_quant_info_to_json(method_name, name, cfg, ckpt, quant_s,
                                         os.path.join(run_dir, "info.json"), extra=info)
                 print(f"{name} w{wbits}: quantized in {quant_s:.1f}s, saved to {run_dir}", flush=True)
+                if mem_metrics:
+                    for m_name in ("vram_allocated", "vram_reserved", "cpu_rss", "cpu_vms"):
+                        print(f"  {m_name}: peak {mem_metrics[m_name + '_peak_gib']:.3f} GiB, "
+                              f"avg {mem_metrics[m_name + '_avg_gib']:.3f} GiB", flush=True)
+                prof_metrics = {}
                 if args.profile:
+                    prof_stats = prof.summary("name")
                     prof.print_summary()
                     prof.save(os.path.join(run_dir, "profile.json"),
                               metadata=dict(model=name, method=method_name, bits=wbits, sym=args.sym,
                                             groupsize=args.groupsize, **info))
                     print(f"profile saved to {os.path.join(run_dir, 'profile.json')}", flush=True)
+                    for stage in ("calib_forward", "add_batch", "hessian_prep", "cholesky_inv",
+                                  "gptq_loop", "kernel", "requant_forward", "pack"):
+                        if stage in prof_stats:
+                            prof_metrics[f"profile_{stage}_gpu_ms"] = round(prof_stats[stage]["gpu_total_ms"], 3)
                 set_profiler(Profiler(enabled=False))
+
+                if timing_csv is not None:
+                    timing_row = {
+                        "model": name,
+                        "method": csv_method_name or method_name,
+                        "parameters": params,
+                        "dataset": "c4",
+                        "wbits": wbits,
+                        "nsamples": args.nsamples_train,
+                        "seqlen": seqlen,
+                        "seed": args.seed,
+                        "groupsize": args.groupsize,
+                        "percdamp": (extra_info or {}).get("percdamp", ""),
+                        "sym": args.sym,
+                        "act_order": act_order,
+                        "offload_acts": args.offload_acts,
+                        "gpu": torch.cuda.get_device_name(dev) if dev.type == "cuda" else "cpu",
+                        "torch_version": torch.__version__,
+                        "quantization_seconds": quant_s,
+                    }
+                    timing_row.update(mem_metrics)
+                    timing_row.update(prof_metrics)
 
             if args.eval:
                 base = dict(model=name, method=(csv_method_name or method_name) if wbits < 16 else "FP16", params=params,
@@ -195,9 +245,19 @@ def run_quantization(args, method_name, make_method, needs_calibration, act_orde
                                  sequential=args.sequential_eval)
                 append_csv_rows(args.out, rows)
                 ppls = {r["split"]: r["ppl"] for r in rows}
+                eval_secs = {r["split"]: r["eval_seconds"] for r in rows}
+                if timing_row is not None:
+                    timing_row["train_ppl"] = ppls["train"]
+                    timing_row["val_ppl"] = ppls["val"]
+                    timing_row["train_eval_seconds"] = eval_secs["train"]
+                    timing_row["val_eval_seconds"] = eval_secs["val"]
                 summary.append((name, wbits, ppls["train"], ppls["val"]))
                 print(f"{name} w{wbits}: train PPL {ppls['train']:.2f}  val PPL {ppls['val']:.2f}  "
                       f"(quant {quant_s:.0f}s)", flush=True)
+
+            if timing_csv is not None and timing_row is not None:
+                timing_csv.append(timing_row)
+                print(f"timing & memory metrics appended to {args.timing_csv}", flush=True)
 
             del model
             gc.collect()
