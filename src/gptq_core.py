@@ -43,6 +43,22 @@ class Quantizer:
 
 
 # --------------------------------------------------------------------------- GPTQ
+# MyGPTQ: replaces `H = cholesky(H); H = cholesky_inverse(H); Hinv = cholesky(H, upper=True)`.
+def cholesky_inverse_upper(H):
+    """Upper Cholesky factor of H^-1 (U with U^T U = H^-1), without forming H^-1. Overwrites H.
+
+    torch.cholesky_inverse needs 3 extra H-sized buffers (9 GiB for the 28672 x 28672 fc2 Hessian of OPT-30B);
+    this needs at most 1. With J = the row/column reversal and J H J = L L^T (Cholesky):
+    H = R R^T where R = J L J is upper triangular, so H^-1 = R^-T R^-1 and U = R^-1 (upper, positive diagonal).
+    """
+    H.copy_(H.flip(0, 1))                 # J H J
+    torch.linalg.cholesky(H, out=H)       # L (lower)
+    H.copy_(H.flip(0, 1))                 # R = J L J (upper), H = R R^T
+    Hinv = torch.eye(H.shape[0], device=H.device, dtype=H.dtype)
+    torch.linalg.solve_triangular(H, Hinv, upper=True, out=Hinv)  # R^-1, computed in place
+    return Hinv
+
+
 class GPTQ:
     def __init__(self, layer: nn.Linear):
         assert isinstance(layer, nn.Linear),  "GPTQ only supports nn.Linear layers" 
@@ -101,9 +117,8 @@ class GPTQ:
         H[idx, idx] += percdamp * torch.mean(torch.diag(H))
         prof.end_event("hessian_prep")  # MyGPTQ
         prof.begin_event("cholesky_inv")  # MyGPTQ
-        H = torch.linalg.cholesky(H)
-        H = torch.cholesky_inverse(H)
-        Hinv = torch.linalg.cholesky(H, upper=True)
+        Hinv = cholesky_inverse_upper(H)  # MyGPTQ: was cholesky -> cholesky_inverse -> cholesky(upper=True)
+        del H  # MyGPTQ: H now holds garbage; free it before the loop (3 GiB for the OPT-30B fc2)
         prof.end_event("cholesky_inv")  # MyGPTQ
 
         prof.begin_event("gptq_loop")  # MyGPTQ

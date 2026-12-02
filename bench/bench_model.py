@@ -11,10 +11,13 @@ from quant_pack import QuantLinear, load_quantized, unpack_codes
 import quant_cuda
 from gptq_orig_kernel import orig
 from inference_testing_commons import pack3
+from quant_common import QuantConfig, QuantizedLinearLayerPacked4, load_quantized_opt_model
+from opt_model_utils import OPTModelAdapter
 
 REPO = os.path.dirname(HERE)
 MODEL_DIR = os.path.join(REPO, "resources", "opt-6.7b-w3-g-1")   # simple-gptq-v1 checkpoint (not in git)
 TOKENS = os.path.join(REPO, "cache", "c4_val_opt_seq2048.pt")    # tokenized C4 val, same file data_c4.get_c4_eval writes
+MODEL_DIR4 = os.path.join(REPO, "output", "opt-6.7b_gptq_cuda_v1_w4_g-1")   # this repo's 4-bit run: model.pt + info.json
 
 
 class OrigQ3Linear(nn.Module):
@@ -72,9 +75,35 @@ class MyQ3LinearV2Orig(OrigQ3Linear):
 
 def swap_layers(model, cls):
     for name, m in list(model.named_modules()):
-        if isinstance(m, QuantLinear):
+        if isinstance(m, (QuantLinear, QuantizedLinearLayerPacked4)):   # 3-bit or 4-bit checkpoint
             parent, child = name.rsplit(".", 1)
             setattr(model.get_submodule(parent), child, cls(m))
+
+
+class MyQ4Linear(nn.Module):
+    """A linear layer on my 4-bit v2 kernel: half in, half out, bias inside, one launch.
+    Uses the checkpoint's packed weights as they are: (out, in/2) uint8 viewed as (out, in/8) int32, no repacking."""
+
+    def __init__(self, ql):
+        super().__init__()
+        self.mat = ql.qweight.view(torch.int32)               # (out, in/8): 8 codes per word, same memory
+        self.scales = ql.scales.float().contiguous()           # (out, 1)
+        self.zeros = ql.zeros.float().contiguous()             # (out, 1), a code: w = scale * (code - zero)
+        self.bias = ql.bias.half()                             # the kernel reads the bias as half
+
+    def forward(self, x):
+        out = torch.empty(self.mat.shape[0], device="cuda", dtype=torch.half)   # rows are outputs here
+        quant_cuda.qmv4_v2(x.reshape(-1), self.mat, out, self.scales, self.zeros, self.bias, WORKSPACE, COUNTER)
+        return out.view(*x.shape[:-1], -1)
+
+class MyQ4LinearV2Orig(MyQ4Linear):
+    """A linear layer on my 4-bit v2_orig kernel: half in, half out, bias inside, one launch."""
+
+    def forward(self, x, out=None, relu=False, residual=False):
+        if out is None:   # with residual=True, out must already hold h: the kernel does out += x W + b
+            out = torch.empty(self.mat.shape[0], device="cuda", dtype=torch.half)   # no launch, v2_orig overwrites it
+        quant_cuda.qmv4_v2_orig(x.reshape(-1), self.mat, out, self.scales, self.zeros, self.bias, WORKSPACE, COUNTER, relu=relu, residual=residual)
+        return out.view(*x.shape[:-1], -1)
 
 @torch.no_grad()
 def decode(model, ids):
@@ -96,13 +125,20 @@ def main():
     LAYERS = {"orig": OrigQ3Linear,
             "adjLinear": MyQ3Linear,
             "adjLinearV1": MyQ3LinearV1,
-            "adjLinearV2Orig": MyQ3LinearV2Orig}
+            "adjLinearV2Orig": MyQ3LinearV2Orig,
+            "adjLinear4": MyQ4Linear,               # 4-bit, use with --bits 4
+            "adjLinearV2Orig4": MyQ4LinearV2Orig}   # 4-bit, use with --bits 4
     parser = argparse.ArgumentParser()
     parser.add_argument("--layer", default="adjLinear", choices=LAYERS)
+    parser.add_argument("--bits", type=int, default=3, choices=[3, 4])
     args = parser.parse_args()
 
     ids = torch.load(TOKENS, weights_only=True)[:, :128].cuda()
-    model = load_quantized(MODEL_DIR, "cuda")
+    if args.bits == 4:   # this repo's own 4-bit checkpoint, with the repo's loader
+        model = load_quantized_opt_model("facebook/opt-6.7b", OPTModelAdapter(), os.path.join(MODEL_DIR4, "model.pt"),
+                                         QuantConfig(bits=4)).to("cuda").eval()
+    else:
+        model = load_quantized(MODEL_DIR, "cuda")
     swap_layers(model, LAYERS[args.layer])
     torch.cuda.empty_cache()
 

@@ -5,6 +5,7 @@
 #include <c10/cuda/CUDAGuard.h>
 
 #include <cstdint>
+#include <cuda_fp16.h>
 
 // One thread per packed byte -> two output codes.
 __global__ void unpack_4bit_kernel(const uint8_t* packed, uint8_t* out, int64_t n_packed)
@@ -26,6 +27,39 @@ void unpack_4bit_cuda(const at::Tensor& packed, at::Tensor& out)
     const int64_t blocks = (n + threads - 1) / threads;
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     unpack_4bit_kernel<<<blocks, threads, 0, stream>>>(packed.data_ptr<uint8_t>(), out.data_ptr<uint8_t>(), n);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// One thread per packed byte -> two fp16 weights, scale * (code - zero) with the column's group (g_idx).
+// Same fp32 math as QuantizedWeight.dequantize(), then rounded to fp16, so the result is bit-identical to
+// dequantize().to(torch.half) without the [rows, cols] uint8 / fp32 temporaries.
+__global__ void dequant_4bit_half_kernel(const uint8_t* packed, const float* scales, const float* zeros,
+                                         const int64_t* g_idx, __half* out, int64_t n_packed, int64_t n_cols,
+                                         int64_t n_groups)
+{
+    int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x;
+    if (i >= n_packed) return;
+    uint8_t b = packed[i];
+    int64_t row = (2 * i) / n_cols;
+    int64_t col = (2 * i) % n_cols; // even column; the odd one is col + 1 (n_cols is even)
+    int64_t even_param = row * n_groups + g_idx[col];
+    int64_t odd_param = row * n_groups + g_idx[col + 1];
+    out[2 * i] = __float2half(scales[even_param] * (static_cast<float>(b >> 4) - zeros[even_param]));
+    out[2 * i + 1] = __float2half(scales[odd_param] * (static_cast<float>(b & 0x0F) - zeros[odd_param]));
+}
+
+void dequant_4bit_half_cuda(const at::Tensor& packed, const at::Tensor& scales, const at::Tensor& zeros,
+                            const at::Tensor& g_idx, at::Tensor& out)
+{
+    const at::cuda::OptionalCUDAGuard guard(packed.device());
+    const int64_t n = packed.numel();
+    if (n == 0) return;
+    constexpr int threads = 256;
+    const int64_t blocks = (n + threads - 1) / threads;
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    dequant_4bit_half_kernel<<<blocks, threads, 0, stream>>>(packed.data_ptr<uint8_t>(), scales.data_ptr<float>(),
+        zeros.data_ptr<float>(), g_idx.data_ptr<int64_t>(), reinterpret_cast<__half*>(out.data_ptr<at::Half>()), n,
+        out.size(1), scales.size(1));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

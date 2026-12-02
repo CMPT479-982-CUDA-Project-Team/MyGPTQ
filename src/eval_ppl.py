@@ -74,7 +74,7 @@ def evaluate_ppl_sequential(model, input_ids, seqlen, dev):
         m.cpu()
     kwargs = cache["kwargs"]
 
-    for layer in layers:
+    for layer in tqdm(layers, desc="eval (blocks)", unit="block"):
         layer.to(dev)
         for j in range(nsamples):
             hidden[j] = layer(hidden[j : j + 1].to(dev), **kwargs)[0]
@@ -88,7 +88,7 @@ def evaluate_ppl_sequential(model, input_ids, seqlen, dev):
         m.to(dev)
     loss_fct = nn.CrossEntropyLoss()
     nll_sum = 0.0
-    for j in range(nsamples):
+    for j in tqdm(range(nsamples), desc="eval (LM head)"):
         h = hidden[j : j + 1].to(dev)
         for m in post:
             h = m(h)

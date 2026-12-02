@@ -4,6 +4,8 @@
 
 // ---- launchers (defined in quant_cuda_kernel.cu) ----
 void unpack_4bit_cuda(const torch::Tensor& packed, torch::Tensor& out);
+void dequant_4bit_half_cuda(const torch::Tensor& packed, const torch::Tensor& scales, const torch::Tensor& zeros,
+                            const torch::Tensor& g_idx, torch::Tensor& out);
 void gptq_quant_4bit_cuda_v0(float* weight, float* scales,
                              float* zeros, const float* h_inv, float* err, uint8_t* qweight, int* counter,
                              int64_t n_rows, int64_t n_cols, bool enable_groups, bool symmetric);
@@ -24,6 +26,15 @@ void qmv_v2(torch::Tensor vec, torch::Tensor mat, torch::Tensor out, torch::Tens
 void qmv_v2_orig(torch::Tensor vec, torch::Tensor mat, torch::Tensor out, torch::Tensor scales, torch::Tensor zeros,
                  torch::Tensor bias, torch::Tensor workspace, torch::Tensor counter, int threads, int k_per_block,
                  bool relu, bool residual);
+
+// ---- 4-bit qmv launchers (defined in qmv4_kernel.cu) ----
+// mat: (N, K/8) int32, the repo's saved 4-bit format viewed as int32
+// in a nutshell: 8 weights are packed into one word
+void qmv4_v2(torch::Tensor vec, torch::Tensor mat, torch::Tensor out, torch::Tensor scales, torch::Tensor zeros,
+             torch::Tensor bias, torch::Tensor workspace, torch::Tensor counter, int threads, int k_per_block);
+void qmv4_v2_orig(torch::Tensor vec, torch::Tensor mat, torch::Tensor out, torch::Tensor scales, torch::Tensor zeros,
+                  torch::Tensor bias, torch::Tensor workspace, torch::Tensor counter, int threads, int k_per_block,
+                  bool relu, bool residual);
 
 // all GPTQ kernel versions share the launcher signature of v1 (v0 through the adapter below)
 using gptq_quant_4bit_launcher = decltype(&gptq_quant_4bit_cuda_v1);
@@ -57,6 +68,25 @@ torch::Tensor unpack_4bit(const torch::Tensor& packed) {
   TORCH_CHECK(packed.dim() == 2, "packed must be 2-D [rows, cols/2]");
   auto out = torch::empty({packed.size(0), packed.size(1) * 2}, packed.options());
   unpack_4bit_cuda(packed, out);
+  return out;
+}
+
+// Dequantize packed 4-bit weights straight to fp16: [rows, cols/2] uint8 (format of unpack_4bit) with
+// scales/zeros [rows, n_groups] float32 and g_idx [cols] int64 -> [rows, cols] half.
+// Same values as QuantizedWeight.dequantize().to(torch.half).
+torch::Tensor dequant_4bit_half(const torch::Tensor& packed, const torch::Tensor& scales, const torch::Tensor& zeros,
+                                const torch::Tensor& g_idx) {
+  CHECK_INPUT(packed);
+  CHECK_INPUT(scales);
+  CHECK_INPUT(zeros);
+  CHECK_INPUT(g_idx);
+  TORCH_CHECK(packed.scalar_type() == torch::kUInt8, "packed must be uint8");
+  TORCH_CHECK(scales.scalar_type() == torch::kFloat32, "scales must be float32");
+  TORCH_CHECK(zeros.scalar_type() == torch::kFloat32, "zeros must be float32");
+  TORCH_CHECK(g_idx.scalar_type() == torch::kInt64, "g_idx must be int64");
+  TORCH_CHECK(packed.dim() == 2, "packed must be 2-D [rows, cols/2]");
+  auto out = torch::empty({packed.size(0), packed.size(1) * 2}, packed.options().dtype(torch::kHalf));
+  dequant_4bit_half_cuda(packed, scales, zeros, g_idx, out);
   return out;
 }
 
@@ -131,6 +161,8 @@ std::vector<torch::Tensor> gptq_quant_4bit_v1_groups(const torch::Tensor& weight
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("unpack_4bit", &unpack_4bit, "Unpack 4-bit codes [rows, cols/2] -> [rows, cols] (uint8, CUDA)");
+  m.def("dequant_4bit_half", &dequant_4bit_half,
+        "Dequantize packed 4-bit weights [rows, cols/2] -> [rows, cols] (half, CUDA)");
   m.def("gptq_quant_4bit_v0", &gptq_quant_4bit_v0, "GPTQ quantization (v0) (float32, CUDA)");
   m.def("gptq_quant_4bit_v0_groups", &gptq_quant_4bit_v0_groups,
         "GPTQ quantization (v0) with groups of 128 columns -> (qweight, scales, zeros) (float32, CUDA)",
@@ -150,6 +182,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("vec"), py::arg("mat"), py::arg("out"), py::arg("scales"), py::arg("zeros"), py::arg("bias"),
         py::arg("workspace"), py::arg("counter"), py::arg("threads") = 128, py::arg("k_per_block") = 256);
   m.def("qmv_v2_orig", &qmv_v2_orig, py::arg("vec"), py::arg("mat"), py::arg("out"), py::arg("scales"), py::arg("zeros"),
+        py::arg("bias"), py::arg("workspace"), py::arg("counter"), py::arg("threads") = 256, py::arg("k_per_block") = 512,
+        py::arg("relu") = false, py::arg("residual") = false);
+
+  // 4-bit qmv
+  m.def("qmv4_v2", &qmv4_v2,
+        py::arg("vec"), py::arg("mat"), py::arg("out"), py::arg("scales"), py::arg("zeros"), py::arg("bias"),
+        py::arg("workspace"), py::arg("counter"), py::arg("threads") = 128, py::arg("k_per_block") = 256);
+  m.def("qmv4_v2_orig", &qmv4_v2_orig, py::arg("vec"), py::arg("mat"), py::arg("out"), py::arg("scales"), py::arg("zeros"),
         py::arg("bias"), py::arg("workspace"), py::arg("counter"), py::arg("threads") = 256, py::arg("k_per_block") = 512,
         py::arg("relu") = false, py::arg("residual") = false);
 }

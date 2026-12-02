@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from opt_model_utils import OPTModelAdapter, find_layers, create_blank_opt_model
 from gptq_core import Quantizer
 from profiler import get_profiler
+import quant_cuda
 
 @dataclass(frozen=True)
 class QuantConfig:
@@ -129,8 +130,11 @@ class QuantizedLinearLayer(nn.Module):
         return F.linear(x, w, self.bias)
 
 class QuantizedLinearLayerPacked4(nn.Module):
-    """A linear layer with packed quantized weights. Not efficient, just for possible testing."""
-    # TODO: custom CUDA kernel
+    """A linear layer with packed quantized weights. Dequantizes the whole weight on every call, then F.linear;
+    fine for many tokens at once (PPL eval), not for single-token decoding."""
+    # Dequantize with the quant_cuda.dequant_4bit_half kernel (fp16 CUDA input only). False = the PyTorch path below,
+    # for performance comparisons. Set by the entry points' --no-dequant-kernel.
+    use_dequant_kernel = True
 
     def __init__(self, infeatures, outfeatures, group_size=-1, use_bias=True):
         super().__init__()
@@ -156,9 +160,11 @@ class QuantizedLinearLayerPacked4(nn.Module):
         return QuantizedWeightPacked(codes=self.qweight, scale=self.scales, zero=self.zeros, g_idx=self.g_idx)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # TODO: unpack the packed quantized weight and dequantize it to make this work.
-        #       Ultimately, need a custom CUDA kernel to do this efficiently.
-        w = unpack_4bit_quantized_weight(self.qweight_obj).dequantize().to(x.dtype)
+        if self.use_dequant_kernel and x.is_cuda and x.dtype == torch.float16:
+            # packed codes -> fp16 weight in one pass; same values as the line below
+            w = quant_cuda.dequant_4bit_half(self.qweight, self.scales, self.zeros, self.g_idx)
+        else:
+            w = unpack_4bit_quantized_weight(self.qweight_obj).dequantize().to(x.dtype)
         bias = self.bias.to(x.dtype) if self.bias is not None else None
         return F.linear(x, w, bias)
 
@@ -198,7 +204,7 @@ def capture_block_inputs(model: nn.Module, adapter: OPTModelAdapter, dataloader,
     inps = torch.zeros(
         (nsamples, model.seqlen, model.config.hidden_size), dtype=dtype, device=act_device or dev
     )
-    cache = {'i': 0}
+    cache = {'i': 0, 'inps': inps} # inps is reached through cache, so it can be dropped from the Catcher below
     captured_kwargs = {}
 
     # YHB: trick for capturing the input to the first layer of the model, and storing it in `inps`
@@ -210,7 +216,7 @@ def capture_block_inputs(model: nn.Module, adapter: OPTModelAdapter, dataloader,
             #inps[cache['i']] = inp
             #cache['i'] += 1
             #cache['attention_mask'] = kwargs['attention_mask']
-            inps[cache['i']] = inp
+            cache['inps'][cache['i']] = inp
             cache['i'] += 1
             captured_kwargs.update(kwargs)
             raise ValueError
@@ -223,6 +229,9 @@ def capture_block_inputs(model: nn.Module, adapter: OPTModelAdapter, dataloader,
                 pass
     finally:
         blocks[0] = blocks[0].module
+    # The local Catcher class stays alive until the next gc (it is in a ref cycle), and so does everything its
+    # forward() refers to. Without this, the first `inps` buffer would stay on the GPU for the whole quantization.
+    cache.clear()
 
     blocks[0] = blocks[0].cpu()
     for module in pre_block_modules:
@@ -233,16 +242,23 @@ def capture_block_inputs(model: nn.Module, adapter: OPTModelAdapter, dataloader,
 
 def run_block(block: nn.Module, inps: torch.Tensor, outs: torch.Tensor, kwargs: dict, dev=None) -> torch.Tensor:
     """Run a block of the model on the given inputs and kwargs. Returns a stacked output tensor.
-    If inps/outs live on the CPU, each sample is copied to dev (the block's device) and the result back."""
+    If inps/outs live on the CPU, each sample is copied to dev (the block's device) and the result back.
+    outs=None: discard the outputs (calibration pass, where only the forward hooks matter)."""
     for i in range(inps.shape[0]):
-        outs[i] = block(inps[i].unsqueeze(0).to(dev or inps.device), **kwargs)[0]
+        out = block(inps[i].unsqueeze(0).to(dev or inps.device), **kwargs)[0]
+        if outs is not None:
+            outs[i] = out
     return outs
 
 @torch.no_grad()
-def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMethod, dataloader, dev, cfg: QuantConfig, act_device=None) -> dict[str, QuantizedWeight]:
+def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMethod, dataloader, dev, cfg: QuantConfig, act_device=None,
+                   pack=False) -> dict[str, QuantizedWeight]:
     """Quantize all linear layers in the model using the specified quantization configuration. Returns a dict of QuantizedWeight.
     act_device: where to keep the calibration activations (default: dev; "cpu" saves 2 x nsamples x seqlen x hidden
-    fp16 of VRAM at the cost of one host<->device copy per sample per pass)."""
+    fp16 of VRAM at the cost of one host<->device copy per sample per pass).
+    pack: replace each block's linear layers with QuantizedLinearLayerPacked4 as soon as the block is done, and return an
+    empty dict. Host RAM then grows by ~0.56 bytes per weight instead of 3 (the dequantized fp16 weight + the uint8 codes),
+    e.g. ~16 GiB instead of ~83 GiB for OPT-30B. Same result as make_quant4_model_from_quantized_weights afterwards."""
     
     use_cache = model.config.use_cache
     model.config.use_cache = False
@@ -255,7 +271,9 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
         inps, kwargs = capture_block_inputs(model, adapter, dataloader, dev, method.calibration_samples, act_device)  # the generic Catcher
         prof.end_event("capture_inputs")
 
-    outs = torch.zeros_like(inps) if inps is not None else None
+    # VRAM: `outs` is only allocated for the requant forward pass, so it doesn't sit next to the Hessians and the
+    # Cholesky temporaries while the block is being quantized (2.5 GiB for OPT-13B; that was the OOM peak).
+    outs = None
 
     results = {} # dict of QuantizedWeight
     for i in range(len(blocks)):
@@ -280,7 +298,7 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
             # YHB: run the forward pass of the layer for all calibration data
             # YHB: the forward hook will be called for each sub layer, and the input data will be added to the LayerQuantizer object
             prof.begin_event("calib_forward") # includes the add_batch hooks (Hessian accumulation)
-            outs = run_block(block, inps, outs, kwargs, dev)
+            run_block(block, inps, None, kwargs, dev) # outputs unused: the requant pass below recomputes them
             prof.end_event("calib_forward")
             for h in handles:
                 h.remove()
@@ -290,6 +308,7 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
         #             (except the first one, which is from the quantized rerun of the previous 
         #             layer) are calculated using the unquantized weight matrices of previous sub 
         #             layers in this layer
+        packed_layers = {} # pack=True: QuantizedLinearLayerPacked4 (CPU) for each linear layer, swapped in after the requant pass
         for name, linear_layer in linear_layers.items():
             print(i, name)
             print('Quantizing ...')
@@ -298,20 +317,29 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
             quantized_weight = layer_quantizer.quantize_layer(linear_layer, inps)
             prof.end_event(f"quantize/{name}")
             linear_layer.weight.data = quantized_weight.dequantize().to(linear_layer.weight.dtype)
-            # keep results on CPU
-            results[f'model.decoder.layers.{i}.{name}'] = quantized_weight.to('cpu') # TODO: remove magic string
+            if pack:
+                prof.begin_event("pack")
+                packed_layers[name] = make_quant4_layer(linear_layer, cfg)
+                packed_layers[name].set_quantized_weight(quantized_weight)
+                prof.end_event("pack")
+            else:
+                # keep results on CPU
+                results[f'model.decoder.layers.{i}.{name}'] = quantized_weight.to('cpu') # TODO: remove magic string
 
         # YHB: rerun the block for all samples with the quantized weights, and collect the output for the next layer
         prof.begin_event("requant_forward")
-        outs = run_block(block, inps, outs, kwargs, dev) if method.needs_calibration else None
+        outs = run_block(block, inps, torch.empty_like(inps), kwargs, dev) if method.needs_calibration else None
         prof.end_event("requant_forward")
+        for name, packed_layer in packed_layers.items():
+            replace_sublayer(block, name, packed_layer) # the nn.Linear (dequantized fp16 weight) is dropped here
+        del packed_layers
         blocks[i] = block.cpu()
         del block
         del layer_quantizers
         torch.cuda.empty_cache()
         prof.end_event("block")
 
-        inps, outs = outs, inps
+        inps, outs = outs, None # free the old inputs before the next block's Hessians are allocated
 
     model.config.use_cache = use_cache
     # The Catcher closure keeps `inps` alive (local class -> ref cycle) until the next gc,
@@ -322,15 +350,23 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
 
     return results
 
+def make_quant4_layer(linear: nn.Linear, cfg: QuantConfig) -> QuantizedLinearLayerPacked4:
+    """An empty QuantizedLinearLayerPacked4 (on the CPU) with the shape and bias of the given linear layer."""
+    quantized_layer = QuantizedLinearLayerPacked4(linear.in_features, linear.out_features, group_size=cfg.group_size, use_bias=linear.bias is not None)
+    if linear.bias is not None:
+        quantized_layer.bias.data.copy_(linear.bias.data)
+    return quantized_layer
+
+def replace_sublayer(module: nn.Module, name: str, new_layer: nn.Module):
+    """Replace the sub-module `name` (e.g. 'self_attn.q_proj') of module with new_layer."""
+    parent_name, _, attr = name.rpartition('.')
+    setattr(module.get_submodule(parent_name), attr, new_layer)
+
 """Replace the linear layers in the model with QuantizedLinearLayerPacked4 layers, for save & load."""
 def make_quant4_model(model, adapter: OPTModelAdapter, cfg: QuantConfig):
     for i, block in enumerate(adapter.blocks(model)):
         for name, linear in adapter.linear_sublayers(block).items():
-            parent_name, _, attr = name.rpartition('.')
-            quantized_layer = QuantizedLinearLayerPacked4(linear.in_features, linear.out_features, group_size=cfg.group_size, use_bias=linear.bias is not None)
-            if linear.bias is not None:
-                quantized_layer.bias.data.copy_(linear.bias.data)
-            setattr(block.get_submodule(parent_name), attr, quantized_layer)
+            replace_sublayer(block, name, make_quant4_layer(linear, cfg))
 
 def make_quant4_model_from_quantized_weights(model, adapter: OPTModelAdapter, quantized_weights: dict[str, QuantizedWeight], cfg: QuantConfig):
     make_quant4_model(model, adapter, cfg)
