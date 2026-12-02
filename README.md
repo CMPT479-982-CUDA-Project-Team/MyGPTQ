@@ -65,12 +65,20 @@ that don't fit on the GPU, and `--profile`, which prints the time spent in each 
 python src/evaluate.py output/opt-125m_gptq_cuda_v1_w4_g-1
 python src/evaluate.py output/*_w4_* --nsamples-eval 4         # several runs; quick check
 python src/evaluate.py output/opt-2.7b_gptq_torch_w4_g-1 --sequential --no-train  # block by block, val only
+python src/evaluate.py output/opt-6.7b_gptq_cuda_v1_w4_g128 --no-train --no-dequant-kernel  # old PyTorch dequantize path, for timing
 
 # FP16 baselines of the unquantized models (appends to results/c4_ppl.csv)
 python src/run_c4_ppl.py                                       # 125m, 350m, 1.3b, 2.7b
 python src/run_c4_ppl.py --models 125m 1.3b                    # pick sizes
 python src/run_c4_ppl.py --models 125m --nsamples-eval 4 --nsamples-train 4   # smoke test
 ```
+
+The saved models use `QuantizedLinearLayerPacked4` (4-bit codes packed two per byte). Its forward pass rebuilds the
+fp16 weight on every call with the `quant_cuda.dequant_4bit_half` kernel (`csrc/quant_cuda_kernel.cu`), then runs a
+normal fp16 matmul. The kernel gives the same values as `QuantizedWeight.dequantize()`, about 2x faster end to end
+(OPT-6.7B g128, 64 val windows: 46 s -> 22 s, same PPL). `--no-dequant-kernel` (on `evaluate.py`, and on
+`gptq_quantize.py` / `rtn_quantize.py` for `--eval`) switches back to the PyTorch unpack + dequantize path, so the two
+can be compared. Rebuild the extension (`python setup_cuda.py build_ext --inplace`) after pulling this change.
 
 
 # Inference Kernels

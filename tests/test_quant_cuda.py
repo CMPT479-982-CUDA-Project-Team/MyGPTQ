@@ -30,6 +30,26 @@ def test_unpack_4bit():
     print("test_unpack_4bit: OK")
 
 
+def test_dequant_4bit_half():
+    torch.manual_seed(0)
+    for rows, cols, group_size, act_order in [(7, 10, -1, False), (768, 3072, 128, False), (4096, 11008, -1, False),
+                                              (1024, 4096, 128, True)]:
+        codes = torch.randint(0, 16, (rows, cols), dtype=torch.uint8, device="cuda")
+        n_groups = 1 if group_size == -1 else cols // group_size
+        scale = torch.rand(rows, n_groups, device="cuda") * 0.02 + 1e-3
+        zero = torch.randint(0, 16, (rows, n_groups), device="cuda").float()
+        g_idx = torch.arange(cols, device="cuda") // (cols if group_size == -1 else group_size)
+        if act_order:
+            g_idx = g_idx[torch.randperm(cols, device="cuda")]  # groups in permuted column order
+        qw = QuantizedWeight(codes=codes, scale=scale, zero=zero, g_idx=g_idx)
+        packed = pack_4bit_quantized_weight(qw).codes.contiguous()
+
+        out = quant_cuda.dequant_4bit_half(packed, scale, zero, g_idx)
+        ref = qw.dequantize().to(torch.half)
+        assert torch.equal(out, ref), f"mismatch vs QuantizedWeight.dequantize() at {rows}x{cols} g{group_size}"
+    print("test_dequant_4bit_half: OK")
+
+
 def gptq_hinv(H: torch.Tensor, percdamp: float = 0.01) -> torch.Tensor:
     """Same Hinv as gptq_core.GPTQ.quantize (dead columns, dampening, upper Cholesky of H^-1)."""
     H = H.clone()
@@ -139,6 +159,7 @@ def test_gptq_quant_4bit_groups(version):
 if __name__ == "__main__":
     assert torch.cuda.is_available(), "CUDA GPU required"
     test_unpack_4bit()
+    test_dequant_4bit_half()
     for version in GPTQ_VERSIONS:
         test_gptq_quant_4bit(version)
         test_gptq_quant_4bit_groups(version)

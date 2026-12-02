@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from opt_model_utils import OPTModelAdapter, find_layers, create_blank_opt_model
 from gptq_core import Quantizer
 from profiler import get_profiler
+import quant_cuda
 
 @dataclass(frozen=True)
 class QuantConfig:
@@ -129,8 +130,11 @@ class QuantizedLinearLayer(nn.Module):
         return F.linear(x, w, self.bias)
 
 class QuantizedLinearLayerPacked4(nn.Module):
-    """A linear layer with packed quantized weights. Not efficient, just for possible testing."""
-    # TODO: custom CUDA kernel
+    """A linear layer with packed quantized weights. Dequantizes the whole weight on every call, then F.linear;
+    fine for many tokens at once (PPL eval), not for single-token decoding."""
+    # Dequantize with the quant_cuda.dequant_4bit_half kernel (fp16 CUDA input only). False = the PyTorch path below,
+    # for performance comparisons. Set by the entry points' --no-dequant-kernel.
+    use_dequant_kernel = True
 
     def __init__(self, infeatures, outfeatures, group_size=-1, use_bias=True):
         super().__init__()
@@ -156,9 +160,11 @@ class QuantizedLinearLayerPacked4(nn.Module):
         return QuantizedWeightPacked(codes=self.qweight, scale=self.scales, zero=self.zeros, g_idx=self.g_idx)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # TODO: unpack the packed quantized weight and dequantize it to make this work.
-        #       Ultimately, need a custom CUDA kernel to do this efficiently.
-        w = unpack_4bit_quantized_weight(self.qweight_obj).dequantize().to(x.dtype)
+        if self.use_dequant_kernel and x.is_cuda and x.dtype == torch.float16:
+            # packed codes -> fp16 weight in one pass; same values as the line below
+            w = quant_cuda.dequant_4bit_half(self.qweight, self.scales, self.zeros, self.g_idx)
+        else:
+            w = unpack_4bit_quantized_weight(self.qweight_obj).dequantize().to(x.dtype)
         bias = self.bias.to(x.dtype) if self.bias is not None else None
         return F.linear(x, w, bias)
 
