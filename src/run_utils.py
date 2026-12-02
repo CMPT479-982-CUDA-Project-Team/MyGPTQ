@@ -1,7 +1,7 @@
 """Shared CLI / sweep / CSV helpers for the quantization and evaluation entry points.
 
 resolve_model_name() and append_csv_rows() are ported from Ahmed's code in run_gptq_c4.py. add_common_cli_args() and run_quantization()
-are adapted from that file's main(), using MyGPTQ's quantize_model -> packing -> save path instead of
+are adapted from that file's main(), using MyGPTQ's quantize_model (with packing) -> save path instead of
 its in-place sequential driver.
 """
 import argparse
@@ -17,7 +17,7 @@ from eval_ppl import evaluate_ppl, evaluate_ppl_sequential
 from opt_model_utils import OPTModelAdapter, get_opt
 from profiler import Profiler, set_profiler
 from quant_common import (
-    QuantConfig, quantize_model, make_quant4_model_from_quantized_weights, save_quant_info_to_json,
+    QuantConfig, quantize_model, save_quant_info_to_json,
 )
 
 DEFAULT_MODELS = ["opt-125m", "opt-350m", "opt-1.3b", "opt-2.7b"]
@@ -150,16 +150,14 @@ def run_quantization(args, method_name, make_method, needs_calibration, act_orde
                 torch.cuda.synchronize()
                 t0 = time.time()
                 prof.begin_event("quantize_model")
-                qweights = quantize_model(model, adapter, make_method(cfg), calib, dev, cfg,
-                                          act_device="cpu" if args.offload_acts else None)
+                # pack=True: each block's linear layers become QuantizedLinearLayerPacked4 as soon as the block is done
+                # (keeps host RAM low for big models), so quant_s includes the packing
+                quantize_model(model, adapter, make_method(cfg), calib, dev, cfg,
+                               act_device="cpu" if args.offload_acts else None, pack=True)
                 prof.end_event("quantize_model")
                 torch.cuda.synchronize()
                 quant_s = time.time() - t0
 
-                prof.begin_event("pack")
-                make_quant4_model_from_quantized_weights(model, adapter, qweights, cfg)
-                prof.end_event("pack")
-                del qweights
                 run_dir = os.path.join(args.output_dir, run_dir_name(name, method_name, cfg, act_order))
                 os.makedirs(run_dir, exist_ok=True)
                 ckpt = os.path.join(run_dir, "model.pt")
