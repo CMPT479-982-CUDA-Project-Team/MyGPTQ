@@ -4,6 +4,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from bench_model import load_quantized, swap_layers, MyQ3LinearV2Orig, MODEL_DIR, TOKENS
+from bench_model import MyQ4LinearV2Orig, MODEL_DIR4, QuantConfig, load_quantized_opt_model, OPTModelAdapter
+import argparse, os
 
 
 class Engine:
@@ -68,9 +70,18 @@ def time_engine(engine, ids):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--bits", type=int, default=3, choices=[3, 4])
+    args = parser.parse_args()
+
     ids = torch.load(TOKENS, weights_only=True)[0, :128].cuda()    # (128,) token ids
-    model = load_quantized(MODEL_DIR, "cuda")
-    swap_layers(model, MyQ3LinearV2Orig)
+    if args.bits == 4:   # this repo's own 4-bit checkpoint, on my 4-bit v2_orig linears
+        model = load_quantized_opt_model("facebook/opt-6.7b", OPTModelAdapter(), os.path.join(MODEL_DIR4, "model.pt"),
+                                         QuantConfig(bits=4)).to("cuda").eval()
+        swap_layers(model, MyQ4LinearV2Orig)
+    else:
+        model = load_quantized(MODEL_DIR, "cuda")
+        swap_layers(model, MyQ3LinearV2Orig)
     torch.cuda.empty_cache()
     engine = Engine(model)
 
