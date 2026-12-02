@@ -118,6 +118,7 @@ class GPTQ:
         prof.end_event("hessian_prep")  # MyGPTQ
         prof.begin_event("cholesky_inv")  # MyGPTQ
         Hinv = cholesky_inverse_upper(H)  # MyGPTQ: was cholesky -> cholesky_inverse -> cholesky(upper=True)
+        del H  # MyGPTQ: H now holds garbage; free it before the loop (3 GiB for the OPT-30B fc2)
         prof.end_event("cholesky_inv")  # MyGPTQ
 
         prof.begin_event("gptq_loop")  # MyGPTQ

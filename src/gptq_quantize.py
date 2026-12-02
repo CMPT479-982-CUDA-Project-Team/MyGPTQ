@@ -1,6 +1,12 @@
 """ entry point for GPTQ quantization """
 
 import argparse
+import os
+
+# Must be set before torch initializes CUDA. The big Hessian-sized buffers (3 GiB for the OPT-30B fc2) alternate with
+# the activation buffers and many small allocations; without expandable segments the cache fragments and a 30B run
+# OOMs with ~2-3 GiB "reserved but unallocated". An explicit PYTORCH_CUDA_ALLOC_CONF in the environment wins.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import torch
 import torch.nn as nn
@@ -113,6 +119,7 @@ class GPTQLayerQuantizerCUDA_V0(LayerQuantizer):
         prof.end_event("hessian_prep")
         prof.begin_event("cholesky_inv")
         Hinv = cholesky_inverse_upper(H)  # same result as cholesky -> cholesky_inverse -> cholesky(upper=True), less VRAM
+        del H # cholesky_inverse_upper overwrote it; free it before the kernel runs
         prof.end_event("cholesky_inv")
 
         prof.begin_event("kernel")
