@@ -198,7 +198,7 @@ def capture_block_inputs(model: nn.Module, adapter: OPTModelAdapter, dataloader,
     inps = torch.zeros(
         (nsamples, model.seqlen, model.config.hidden_size), dtype=dtype, device=act_device or dev
     )
-    cache = {'i': 0}
+    cache = {'i': 0, 'inps': inps} # inps is reached through cache, so it can be dropped from the Catcher below
     captured_kwargs = {}
 
     # YHB: trick for capturing the input to the first layer of the model, and storing it in `inps`
@@ -210,7 +210,7 @@ def capture_block_inputs(model: nn.Module, adapter: OPTModelAdapter, dataloader,
             #inps[cache['i']] = inp
             #cache['i'] += 1
             #cache['attention_mask'] = kwargs['attention_mask']
-            inps[cache['i']] = inp
+            cache['inps'][cache['i']] = inp
             cache['i'] += 1
             captured_kwargs.update(kwargs)
             raise ValueError
@@ -223,6 +223,9 @@ def capture_block_inputs(model: nn.Module, adapter: OPTModelAdapter, dataloader,
                 pass
     finally:
         blocks[0] = blocks[0].module
+    # The local Catcher class stays alive until the next gc (it is in a ref cycle), and so does everything its
+    # forward() refers to. Without this, the first `inps` buffer would stay on the GPU for the whole quantization.
+    cache.clear()
 
     blocks[0] = blocks[0].cpu()
     for module in pre_block_modules:
@@ -233,9 +236,12 @@ def capture_block_inputs(model: nn.Module, adapter: OPTModelAdapter, dataloader,
 
 def run_block(block: nn.Module, inps: torch.Tensor, outs: torch.Tensor, kwargs: dict, dev=None) -> torch.Tensor:
     """Run a block of the model on the given inputs and kwargs. Returns a stacked output tensor.
-    If inps/outs live on the CPU, each sample is copied to dev (the block's device) and the result back."""
+    If inps/outs live on the CPU, each sample is copied to dev (the block's device) and the result back.
+    outs=None: discard the outputs (calibration pass, where only the forward hooks matter)."""
     for i in range(inps.shape[0]):
-        outs[i] = block(inps[i].unsqueeze(0).to(dev or inps.device), **kwargs)[0]
+        out = block(inps[i].unsqueeze(0).to(dev or inps.device), **kwargs)[0]
+        if outs is not None:
+            outs[i] = out
     return outs
 
 @torch.no_grad()
@@ -255,7 +261,9 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
         inps, kwargs = capture_block_inputs(model, adapter, dataloader, dev, method.calibration_samples, act_device)  # the generic Catcher
         prof.end_event("capture_inputs")
 
-    outs = torch.zeros_like(inps) if inps is not None else None
+    # VRAM: `outs` is only allocated for the requant forward pass, so it doesn't sit next to the Hessians and the
+    # Cholesky temporaries while the block is being quantized (2.5 GiB for OPT-13B; that was the OOM peak).
+    outs = None
 
     results = {} # dict of QuantizedWeight
     for i in range(len(blocks)):
@@ -280,7 +288,7 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
             # YHB: run the forward pass of the layer for all calibration data
             # YHB: the forward hook will be called for each sub layer, and the input data will be added to the LayerQuantizer object
             prof.begin_event("calib_forward") # includes the add_batch hooks (Hessian accumulation)
-            outs = run_block(block, inps, outs, kwargs, dev)
+            run_block(block, inps, None, kwargs, dev) # outputs unused: the requant pass below recomputes them
             prof.end_event("calib_forward")
             for h in handles:
                 h.remove()
@@ -303,7 +311,7 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
 
         # YHB: rerun the block for all samples with the quantized weights, and collect the output for the next layer
         prof.begin_event("requant_forward")
-        outs = run_block(block, inps, outs, kwargs, dev) if method.needs_calibration else None
+        outs = run_block(block, inps, torch.empty_like(inps), kwargs, dev) if method.needs_calibration else None
         prof.end_event("requant_forward")
         blocks[i] = block.cpu()
         del block
@@ -311,7 +319,7 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
         torch.cuda.empty_cache()
         prof.end_event("block")
 
-        inps, outs = outs, inps
+        inps, outs = outs, None # free the old inputs before the next block's Hessians are allocated
 
     model.config.use_cache = use_cache
     # The Catcher closure keeps `inps` alive (local class -> ref cycle) until the next gc,
