@@ -40,8 +40,8 @@ class OrigQ3Linear(nn.Module):
         orig.vecquant3matmul_faster(x.reshape(-1).half(), self.mat, y, self.scales, self.zeros)
         return y.to(x.dtype).reshape(*x.shape[:-1], -1)
 
-WORKSPACE = torch.zeros(16384, device="cuda")
-COUNTER = torch.zeros(16384, dtype=torch.int32, device="cuda")
+WORKSPACE = torch.zeros(32768, device="cuda")
+COUNTER = torch.zeros(32768, dtype=torch.int32, device="cuda")
 
 
 class MyQ3LinearV1(OrigQ3Linear):
@@ -78,10 +78,15 @@ class MyQ3LinearV2Orig(OrigQ3Linear):
         return out.view(*x.shape[:-1], -1)
 
 def swap_layers(model, cls):
-    for name, m in list(model.named_modules()):
-        if isinstance(m, (QuantLinear, QuantizedLinearLayerPacked4)):   # 3-bit or 4-bit checkpoint
-            parent, child = name.rsplit(".", 1)
-            setattr(model.get_submodule(parent), child, cls(m))
+    names = [name for name, m in model.named_modules()
+             if isinstance(m, (QuantLinear, QuantizedLinearLayerPacked4))]   # 3-bit or 4-bit checkpoint
+    for name in names:
+        parent_name, child = name.rsplit(".", 1)
+        parent = model.get_submodule(parent_name)
+        m = getattr(parent, child)
+        m_gpu = m.to("cuda")
+        setattr(parent, child, cls(m_gpu))
+        del m, m_gpu
 
 
 class MyQ4Linear(nn.Module):
@@ -149,13 +154,17 @@ def main():
     ids = torch.load(TOKENS, weights_only=True)[:, :128].cuda()
     if args.ckpt is not None:   # this repo's checkpoint of any model, with the repo's loader
         model = load_quantized_opt_model(args.model, OPTModelAdapter(), os.path.join(args.ckpt, "model.pt"),
-                                         QuantConfig(bits=args.bits)).to("cuda").eval()
+                                         QuantConfig(bits=args.bits)).eval()
+        swap_layers(model, LAYERS[args.layer])
+        model.to("cuda")
     elif args.bits == 4:   # this repo's own 4-bit checkpoint, with the repo's loader
         model = load_quantized_opt_model("facebook/opt-6.7b", OPTModelAdapter(), os.path.join(MODEL_DIR4, "model.pt"),
-                                         QuantConfig(bits=4)).to("cuda").eval()
+                                         QuantConfig(bits=4)).eval()
+        swap_layers(model, LAYERS[args.layer])
+        model.to("cuda")
     else:
         model = load_quantized(MODEL_DIR, "cuda")
-    swap_layers(model, LAYERS[args.layer])
+        swap_layers(model, LAYERS[args.layer])
     torch.cuda.empty_cache()
 
     decode(model, ids[:, :8]) # warm-up

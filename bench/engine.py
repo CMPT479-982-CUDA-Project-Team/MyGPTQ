@@ -43,18 +43,28 @@ class Engine:
     
 
 @torch.no_grad()
-def compare(model, engine, ids):
-    """Run HF and my engine side by side: same top-1 token, same perplexity?"""
-    past, agree, nll_hf, nll_me = None, 0, [], []
+def compare(model, ids, make_engine):
+    """Run HF then my engine (without holding both KV caches at once): same top-1 token, same perplexity?"""
+    past, top1_hf, nll_hf = None, [], []
     for i in range(len(ids)):
         out = model(ids[None, i:i + 1], past_key_values=past, use_cache=True)
         past = out.past_key_values
-        l_hf, l_me = out.logits[0, -1], engine.step(ids[i], i)
-        agree += int(l_hf.argmax() == l_me.argmax())
+        l_hf = out.logits[0, -1]
+        top1_hf.append(l_hf.argmax().item())
         if i + 1 < len(ids):
             nll_hf.append(F.cross_entropy(l_hf.float(), ids[i + 1]).item())
+    del past, out, l_hf
+    torch.cuda.empty_cache()
+
+    engine = make_engine()
+    agree, nll_me = 0, []
+    for i in range(len(ids)):
+        l_me = engine.step(ids[i], i)
+        agree += int(l_me.argmax().item() == top1_hf[i])
+        if i + 1 < len(ids):
             nll_me.append(F.cross_entropy(l_me.float(), ids[i + 1]).item())
     print(f"top-1 agree {agree}/{len(ids)}, ppl HF {np.exp(np.mean(nll_hf)):.3f}, mine {np.exp(np.mean(nll_me)):.3f}")
+    return engine
 
 
 @torch.no_grad()
@@ -80,19 +90,19 @@ def main():
     ids = torch.load(TOKENS, weights_only=True)[0, :128].cuda()    # (128,) token ids
     if args.ckpt is not None:   # this repo's checkpoint of any model, on my v2_orig linears of the same bit width
         model = load_quantized_opt_model(args.model, OPTModelAdapter(), os.path.join(args.ckpt, "model.pt"),
-                                         QuantConfig(bits=args.bits)).to("cuda").eval()
+                                         QuantConfig(bits=args.bits)).eval()
         swap_layers(model, MyQ4LinearV2Orig if args.bits == 4 else MyQ3LinearV2Orig)
+        model.to("cuda")
     elif args.bits == 4:   # this repo's own 4-bit checkpoint, on my 4-bit v2_orig linears
         model = load_quantized_opt_model("facebook/opt-6.7b", OPTModelAdapter(), os.path.join(MODEL_DIR4, "model.pt"),
-                                         QuantConfig(bits=4)).to("cuda").eval()
+                                         QuantConfig(bits=4)).eval()
         swap_layers(model, MyQ4LinearV2Orig)
+        model.to("cuda")
     else:
         model = load_quantized(MODEL_DIR, "cuda")
         swap_layers(model, MyQ3LinearV2Orig)
     torch.cuda.empty_cache()
-    engine = Engine(model)
-
-    compare(model, engine, ids)
+    engine = compare(model, ids, lambda: Engine(model, max_len=len(ids)))
     time_engine(engine, ids[:8])                                    # warm-up
     for r in range(5):
         print(f"round {r + 1}: {time_engine(engine, ids):.2f} ms/token")
