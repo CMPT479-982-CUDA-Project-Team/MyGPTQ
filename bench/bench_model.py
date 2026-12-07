@@ -12,6 +12,7 @@ import quant_cuda
 from gptq_orig_kernel import orig
 from inference_testing_commons import pack3
 from quant_common import QuantConfig, QuantizedLinearLayerPacked4, load_quantized_opt_model
+from quant_common import unpack_4bit_quantized_weight
 from opt_model_utils import OPTModelAdapter
 
 REPO = os.path.dirname(HERE)
@@ -25,7 +26,10 @@ class OrigQ3Linear(nn.Module):
 
     def __init__(self, ql):
         super().__init__()
-        codes = unpack_codes(ql.qweight, 3, ql.in_features)   # (out, in) codes 0..7
+        if isinstance(ql, QuantizedLinearLayerPacked4):        # this repo's checkpoint: 3-bit codes stored two per byte
+            codes = unpack_4bit_quantized_weight(ql.qweight_obj).codes
+        else:
+            codes = unpack_codes(ql.qweight, 3, ql.in_features)   # (out, in) codes 0..7
         self.mat = pack3(codes.t().contiguous()) # (in*3/32, out): the kernel's layout
         self.scales = ql.scales.view(-1).float()
         self.zeros = ql.zeros.view(-1).float() * self.scales   # the kernel wants zero * scale
@@ -100,10 +104,15 @@ class MyQ4Linear(nn.Module):
 class MyQ4LinearV2Orig(MyQ4Linear):
     """A linear layer on my 4-bit v2_orig kernel: half in, half out, bias inside, one launch."""
 
+    def __init__(self, ql):
+        super().__init__(ql)
+        K = self.mat.shape[0] * 8
+        self.k_pb = 1024 if K % 1024 == 0 else 512   # the grid has K / k_pb slices, so k_pb must divide K (2.7B: 2560)
+
     def forward(self, x, out=None, relu=False, residual=False):
         if out is None:   # with residual=True, out must already hold h: the kernel does out += x W + b
             out = torch.empty(self.mat.shape[1], device="cuda", dtype=torch.half)   # no launch, v2_orig overwrites it
-        quant_cuda.qmv4_v2_orig(x.reshape(-1), self.mat, out, self.scales, self.zeros, self.bias, WORKSPACE, COUNTER, relu=relu, residual=residual)
+        quant_cuda.qmv4_v2_orig(x.reshape(-1), self.mat, out, self.scales, self.zeros, self.bias, WORKSPACE, COUNTER, relu=relu, residual=residual, k_per_block=self.k_pb)
         return out.view(*x.shape[:-1], -1)
 
 @torch.no_grad()
@@ -132,10 +141,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--layer", default="adjLinear", choices=LAYERS)
     parser.add_argument("--bits", type=int, default=3, choices=[3, 4])
+    parser.add_argument("--model", default="facebook/opt-6.7b", help="HF name of the model in --ckpt")
+    parser.add_argument("--ckpt", default=None, help="a run folder of this repo (model.pt), any size, 3 or 4 bits; "
+                                                     "default: the 6.7B checkpoints above")
     args = parser.parse_args()
 
     ids = torch.load(TOKENS, weights_only=True)[:, :128].cuda()
-    if args.bits == 4:   # this repo's own 4-bit checkpoint, with the repo's loader
+    if args.ckpt is not None:   # this repo's checkpoint of any model, with the repo's loader
+        model = load_quantized_opt_model(args.model, OPTModelAdapter(), os.path.join(args.ckpt, "model.pt"),
+                                         QuantConfig(bits=args.bits)).to("cuda").eval()
+    elif args.bits == 4:   # this repo's own 4-bit checkpoint, with the repo's loader
         model = load_quantized_opt_model("facebook/opt-6.7b", OPTModelAdapter(), os.path.join(MODEL_DIR4, "model.pt"),
                                          QuantConfig(bits=4)).to("cuda").eval()
     else:
