@@ -190,6 +190,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("vec"), py::arg("mat"), py::arg("out"), py::arg("scales"), py::arg("zeros"), py::arg("bias"),
         py::arg("workspace"), py::arg("counter"), py::arg("threads") = 128, py::arg("k_per_block") = 256);
   m.def("qmv4_v2_orig", &qmv4_v2_orig, py::arg("vec"), py::arg("mat"), py::arg("out"), py::arg("scales"), py::arg("zeros"),
-        py::arg("bias"), py::arg("workspace"), py::arg("counter"), py::arg("threads") = 256, py::arg("k_per_block") = 512,
+        py::arg("bias"), py::arg("workspace"), py::arg("counter"), py::arg("threads") = 512, py::arg("k_per_block") = 1024,
         py::arg("relu") = false, py::arg("residual") = false);
 }
