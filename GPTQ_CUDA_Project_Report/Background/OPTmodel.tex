@@ -1,0 +1,43 @@
+% Background 2.2. Built from paragraph 1 and Table 1 of OptModelIntro.tex.
+% Needs a bib entry for OPT, e.g.:
+% @article{zhang2022opt,
+%   title   = {OPT: Open Pre-trained Transformer Language Models},
+%   author  = {Zhang, Susan and Roller, Stephen and Goyal, Naman and Artetxe, Mikel and Chen, Moya and Chen, Shuohui
+%              and Dewan, Christopher and Diab, Mona and Li, Xian and Lin, Xi Victoria and others},
+%   journal = {arXiv preprint arXiv:2205.01068},
+%   year    = {2022}
+% }
+
+\subsection{OPT Models}
+\label{sec:opt}
+
+OPT~\cite{zhang2022opt} is a family of open decoder-only transformer language models, released in sizes from 125M to
+175B parameters. Every model is a stack of identical decoder layers (Table~\ref{tab:models}). Each layer applies a
+layer norm, multi-head self-attention and a residual addition, followed by a second layer norm, an MLP (fc1, a ReLU,
+then fc2) and a second residual addition. A layer therefore contains six linear layers: the query, key, value and
+output projections ($d \to d$ each), and the two MLP layers fc1 ($d \to 4d$) and fc2 ($4d \to d$), where $d$ is the
+hidden size. These linear layers hold 95--98\% of each model's parameters, and they are the layers GPTQ
+quantizes. At 3 bits, the linear weights of OPT-13B take 4.7\,GB instead of 25.2\,GB in FP16, so the model fits on a
+16\,GB GPU, which it could not do in FP16.
+
+\begin{table}[t]
+  \centering
+  \caption{Architecture of the OPT models we use, and size of their quantized linear layers (weights only).}
+  % Computed from the HF configs: linear weights = layers * (4 d^2 + 2 d * 4d); sizes in GB = 1e9 bytes.
+  % FP16 = 2 bytes/weight, 3-bit = 3/8, 4-bit = 1/2. Scales, zeros and biases not included.
+  \label{tab:models}
+  \begin{tabular}{|l|r|r|r|}
+    \hline
+                                    & OPT-2.7B             & OPT-6.7B             & OPT-13B                \\ \hline
+    Decoder layers                  & 32                   & 32                   & 40                     \\ \hline
+    Hidden size $d$                 & 2560                 & 4096                 & 5120                   \\ \hline
+    Attention heads                 & 32                   & 32                   & 40                     \\ \hline
+    Head size ($d$ / heads)         & 80                   & 128                  & 128                    \\ \hline
+    MLP width ($4d$)                & 10240                & 16384                & 20480                  \\ \hline
+    Parameters, total               & 2.65\,B              & 6.66\,B              & 12.85\,B               \\ \hline
+    Parameters in linear layers     & 2.52\,B              & 6.44\,B              & 12.58\,B               \\ \hline
+    Linear weights, FP16            & 5.03\,GB             & 12.9\,GB             & 25.2\,GB               \\ \hline
+    Linear weights, 4-bit           & 1.26\,GB             & 3.22\,GB             & 6.29\,GB               \\ \hline
+    Linear weights, 3-bit           & 0.94\,GB             & 2.42\,GB             & 4.72\,GB               \\ \hline
+  \end{tabular}
+\end{table}

@@ -1,0 +1,107 @@
+% Needs in the preamble: \usepackage{graphicx}, \usepackage{algorithm}, \usepackage{algpseudocode}
+
+\subsection{The Original GPTQ 3-bit Kernel}
+\label{sec:orig-kernel}
+
+Our baseline is the fused 3-bit kernel released with GPTQ, \texttt{VecQuant3MatMulKernelFaster} (called through
+\texttt{vecquant3matmul\_faster}). It computes $y = y + W^\top x$ for one FP16 input vector $x$ of length $K$ and $N$
+output channels, reading $W$ directly in its packed 3-bit form.
+
+\paragraph{Packing 32 weights into three words.}
+A 3-bit code does not divide a 32-bit word evenly, so the kernel packs weights in groups of 32. The 32 codes of a
+group are written one after another into a 96-bit string, code $k$ taking bits $3k$ to $3k+2$, and the string is cut
+into three 32-bit words (Figure~\ref{fig:pack3}). Thirty codes fit entirely inside one word. The other two cross a
+word boundary: code 10 has its low two bits at the top of word 0 and its third bit at the bottom of word 1, and
+code 21 has its low bit at the top of word 1 and its two high bits at the bottom of word 2. The packed matrix is
+stored transposed, with shape $\frac{3K}{32} \times N$: each column holds all the weights of one output channel,
+and every three rows hold one group of 32 inputs. Each weight is recovered as $w = s\,q - s\,z$, where $q$ is the
+code and $s$ and $z$ are the scale and zero point of its output channel. The product $s\,z$ is computed once
+when the model is loaded, so dequantizing a weight costs one multiply-add.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{images/pack3.png}
+  \caption{How 32 3-bit codes (numbered 0--31) are packed into three 32-bit words, drawn with bit 0 on the left.
+  Code 10 (orange) is split across words 0 and 1, and code 21 (blue) across words 1 and 2.}
+  \label{fig:pack3}
+\end{figure}
+
+\paragraph{Dividing the work.}
+Each thread is responsible for \emph{one output column} $n$ over \emph{one slice of 256 inputs}. A block has 256
+threads, so it covers 256 inputs for 256 consecutive output columns, and the grid is
+$\frac{K}{256} \times \frac{N}{256}$ blocks: 256 blocks for a $4096 \to 4096$ layer and 1024 for fc1 and fc2 of
+OPT-6.7B. A slice of 256 inputs is 8 groups of 32 codes, so each thread reads 24 packed words of its column.
+Because the threads of a warp own adjacent columns of the same packed row, every load of the warp reads 32
+consecutive words, a single 128-byte transaction. Algorithm~\ref{alg:orig} gives the steps of one thread.
+
+\begin{algorithm}[t]
+  \caption{One thread of the original GPTQ 3-bit kernel.}
+  \label{alg:orig}
+  \begin{algorithmic}[1]
+    \Require packed weights $W_q$ ($\frac{3K}{32} \times N$, int32); input $x$ ($K$, FP16);
+      scales $s$ and scaled zeros $z' = s\,z$ ($N$, FP32); output $y$ ($N$, FP32, already holding the bias)
+    \State $b \gets \texttt{blockIdx.x}$; \quad $n \gets 256 \cdot \texttt{blockIdx.y} + \texttt{threadIdx.x}$
+      \Comment{input slice, output column}
+    \State Copy $x[256b \,..\, 256b+255]$ to shared memory as 128 \texttt{half2} pairs $\hat{x}$
+    \State Fill shared table $T[64][32]$ with $T[p][\ell] = (p \bmod 8,\ \lfloor p/8 \rfloor)$ as \texttt{half2}
+      \Comment{every pair of codes}
+    \State \texttt{\_\_syncthreads()}
+    \State $\ell \gets \texttt{threadIdx.x} \bmod 32$; \quad
+      $s_2 \gets (s_n, s_n)$; \quad $z_2 \gets (-z'_n, -z'_n)$ \Comment{as \texttt{half2}}
+    \State $acc \gets 0$ \Comment{FP32}
+    \For{$g = 0$ \textbf{to} $7$} \Comment{8 groups of 32 codes}
+      \State Load $w_0, w_1, w_2 \gets W_q[24b + 3g + \{0, 1, 2\}][n]$ \Comment{coalesced across the warp}
+      \State $acc_2 \gets (0, 0)$ \Comment{\texttt{half2}}
+      \For{$j = 0$ \textbf{to} $15$}
+        \State $p \gets$ bits $6j$ to $6j+5$ of the 96-bit string $w_2 w_1 w_0$
+          \Comment{codes $2j$ and $2j+1$}
+        \State $q_2 \gets T[p][\ell]$ \Comment{unpack two codes}
+        \State $acc_2 \gets \texttt{hfma2}\big(\texttt{hfma2}(q_2, s_2, z_2),\ \hat{x}[16g + j],\ acc_2\big)$
+          \Comment{dequantize, multiply, add}
+      \EndFor
+      \State $acc \gets acc + acc_2.x + acc_2.y$ \Comment{move partial sum to FP32}
+    \EndFor
+    \State \texttt{atomicAdd}$(y[n],\ acc)$ \Comment{combine with the other slices of column $n$}
+  \end{algorithmic}
+\end{algorithm}
+
+\paragraph{Unpacking and multiplying in one step.}
+The kernel never writes a dequantized weight to memory. It reads the codes two at a time: the 96 bits of a group
+hold 16 six-bit fields, and each field holds a pair of codes. Instead of shifting, masking and converting each code
+to FP16, the thread uses the field as an index into a shared table $T$ that holds every possible pair of codes
+already converted to a \texttt{half2}. One table read therefore unpacks two weights. Fields 5 and 10 cross a word
+boundary, and the thread builds them from the two words with a shift and an OR. The table has 64 rows, and each row
+is copied 32 times, once per shared-memory bank. Lane $\ell$ of a warp always reads copy $\ell$, so the 32 lanes hit
+32 different banks and a lookup never causes a bank conflict, even when all lanes read the same pair.
+
+\paragraph{Half precision arithmetic.}
+Dequantization and the multiply-add both use \texttt{half2} instructions, which operate on two FP16 values at
+once, so one \texttt{hfma2} dequantizes two weights and a second one multiplies them by two inputs and adds both
+products to the running sum. Half precision does not reduce the weight traffic: the weights are read in 3 bits in
+any case. It reduces the amount of arithmetic. Each 4-byte word carries $10\frac{2}{3}$ weights, against 2 for an
+FP16 matrix, so the kernel has about five times more weights to unpack and multiply per byte read than an FP16
+matrix-vector product. Pairing the operations halves the number of instructions needed to keep up with memory.
+Accumulating many products in FP16 would lose precision, so each lane sums only 16 products in FP16 before the
+pair is converted and added to an FP32 accumulator.
+
+\paragraph{Atomic additions.}
+The input dimension is split across $\frac{K}{256}$ blocks, so the final value of $y[n]$ is the sum of
+$\frac{K}{256}$ partial sums computed by different blocks: 16 for layers with 4096 inputs, 64 for fc2 of OPT-6.7B
+and 80 for fc2 of OPT-13B. If two blocks executed $y[n] \gets y[n] + acc$ as an ordinary read, add and write, both
+could read the same old value and one partial sum would be lost. \texttt{atomicAdd} performs the read, add and
+write as one indivisible operation, so every partial sum is counted. This choice fixes the interface of the kernel.
+The output must be FP32, since the partial sums are added in FP32, and it must already hold its starting value
+before the launch. In the model, each linear layer therefore takes three launches: a copy of the FP32 bias into $y$,
+the kernel itself, and a cast of $y$ back to FP16. The order in which the blocks add their partial sums is not fixed,
+so the result can differ in the last bits from one run to the next.
+
+% TODO: closing paragraph on what this design costs (atomics + the extra launches -> V1/V2; the shared table
+% rebuilt by every block -> V2), backed by Nsight Compute numbers.
+
+% Sources for this section:
+% - Kernel: third_party/gptq_orig/quant_cuda_kernel.cu, VecQuant3MatMulKernelFaster (lines 167-244);
+%   BLOCKWIDTH = 256, BLOCKHEIGHT = 24 (lines 28-29); launch config in vecquant3matmul_faster_cuda (lines 58-82).
+% - Packing: src/inference_testing_commons.py pack3 (code k at bits 3k..3k+2 of the 96-bit group).
+%   The figure is docs/figures/pack3.png, drawn by docs/figures/make_pack3.py.
+% - Scaled zeros and the bias-copy / cast path: bench/bench_model.py OrigQ3Linear (lines 23-37).
+% - Grid sizes: K/256 x N/256 -> 16x16 (4096->4096), 16x64 (fc1), 64x16 (fc2); 13B fc2: 80x20.

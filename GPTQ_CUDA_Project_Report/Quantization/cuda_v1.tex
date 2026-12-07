@@ -1,0 +1,68 @@
+% Preamble:
+% \usepackage{algorithm}
+% \usepackage{algpseudocode}
+
+Our optimized GPTQ quantization kernel (\textbf{cuda\_v1}) keeps the loop structure and the three steps of v0 and changes how work and data are laid out:
+\begin{itemize}
+  \item \textbf{2D thread blocks}: each block has $128 \times 8$ threads and handles 8 rows. Thread
+    $(t, y)$ owns batch column $t$ of row $y$, so Steps 0--2 run for 8 rows at once.
+  \item \textbf{Shared memory}: at the start of each batch, the block loads into shared memory the
+    batch weights ($8 \times 128$), the error vectors and the batch's $128 \times 128$ diagonal
+    block of $U$. That block is upper triangular, so only its triangle is stored, packed: 33\,KB
+    instead of 64\,KB, which fits the 48\,KB static limit and leaves room for 2 blocks per SM.
+    Steps 0--2 therefore access no global memory; only the 4-bit codes are written out.
+  \item \textbf{Register tiling in Step 3}: all 1024 threads stride over the remaining columns,
+    and each thread updates its column for all 8 rows. Each coalesced load of $U$ is reused for
+    8 rows, and the error reads are shared-memory broadcasts.
+\end{itemize}
+
+\begin{algorithm}[t]
+\caption{GPTQ CUDA kernel v1 (block of $8$ rows $\mathcal{R}$, thread $(t, y)$, $t \in [0,128)$, $y \in [0,8)$)}
+\label{alg:cuda-v1}
+\begin{algorithmic}[1]
+\ForAll{row tiles $\mathcal{R}$ \textbf{in parallel}} \Comment{one block per 8 rows}
+  \For{$c_0 = 0, B, 2B, \dots < n$}
+    \State Load $\bar{W} \gets W_{\mathcal{R},\,c_0:c_0+B}$ and $\bar{U} \gets \operatorname{triu}(U_{c_0:c_0+B,\,c_0:c_0+B})$ into shared memory
+    \State \Call{SyncThreads}{}
+    \If{groups enabled} \Comment{Step 0: one grid per row}
+      \State $(s_y, z_y) \gets$ \Call{RowMinMax}{$\bar{W}_{y,:}$}
+    \EndIf
+    \For{$i = 0$ \textbf{to} $B - 1$}
+      \If{$t = 0$} \Comment{Step 1: 8 rows in parallel}
+        \State $Q_{y,\,c_0+i} \gets \operatorname{clamp}(\lfloor \bar{W}_{yi}/s_y \rceil + z_y,\, 0,\, 15)$
+        \State $\bar{E}_{yi} \gets \big(\bar{W}_{yi} - s_y(Q_{y,\,c_0+i} - z_y)\big) / \bar{U}_{ii}$
+      \EndIf
+      \State \Call{SyncThreads}{}
+      \If{$t \ge i$} \Comment{Step 2: in shared memory}
+        \State $\bar{W}_{yt} \gets \bar{W}_{yt} - \bar{E}_{yi}\, \bar{U}_{it}$
+      \EndIf
+      \State \Call{SyncThreads}{}
+    \EndFor
+    \For{$k = c_0 + B + (128y + t)$; $k < n$; $k \mathrel{+}= 1024$} \Comment{Step 3: register tiling}
+      \State $a_{0..7} \gets 0$
+      \For{$i = 0$ \textbf{to} $B - 1$}
+        \State $u \gets U_{c_0+i,\,k}$ \Comment{one global load, reused for 8 rows}
+        \State $a_r \gets a_r + \bar{E}_{ri}\, u$ \quad \textbf{for} $r = 0..7$
+      \EndFor
+      \State $W_{\mathcal{R}_r,\,k} \gets W_{\mathcal{R}_r,\,k} - a_r$ \quad \textbf{for} $r = 0..7$
+    \EndFor
+    \State \Call{SyncThreads}{}
+  \EndFor
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{Occupancy.}
+On both tested GPUs (RTX 2000 Ada, sm\_89; RTX 5070 Ti, sm\_120) an SM holds at most 1536 threads
+(48 warps) and 64K 32-bit registers. A v1 block has $128 \times 8 = 1024$ threads, so only one block
+fits per SM: $32/48$ warps, or 67\% theoretical occupancy. Registers impose the same limit.
+64 registers per thread are used in the v1 kernel, and
+$1024 \times 64 = 65536$ fills the entire register file. Shared memory (41\,KB per block) is not
+the bottleneck. Reaching 100\% occupancy would require at most $65536/1536 \approx 42$ registers
+per thread, but each thread keeps one Step~3 accumulator per row of the block and already spills
+slightly at 64. Smaller blocks don't help. With fewer threads, the compiler can give each thread
+more registers, so register use rather than thread count caps occupancy again (e.g.\ 512 threads
+at 64 registers allows 2 blocks, again 67\%). Fewer rows per block also means less register
+tiling, so each load of $U$ in Step~3 is reused for fewer rows. We therefore keep the 1024-thread
+configuration: since Step~3 is limited by memory bandwidth, reusing each load of $U$ across 8 rows
+matters more than the extra occupancy.

@@ -1,0 +1,57 @@
+% Preamble:
+% \usepackage{algorithm}
+% \usepackage{algpseudocode}
+
+GPTQ quantizes each row of $W$ independently: every row uses the same $H^{-1}$, but its error only
+propagates along that row. The v0 kernel exploits this by assigning one 128-thread block to each row.
+In each layer, a single launch runs the whole GPTQ loop over 128-column batches. Hessian preparation
+and the Cholesky factor of $H^{-1}$ stay in PyTorch. For batch $b$ (columns $c_0 \ldots c_0{+}127$),
+each block performs:
+\begin{enumerate}
+  \setcounter{enumi}{-1}
+  \item \textbf{Grid fitting} (group size 128 only): each thread loads one weight of the batch. The
+    block-wide min/max reduction then runs warp-level \texttt{\_\_shfl\_down\_sync} reductions, writes
+    one partial result per warp to shared memory and reduces those in the first warp. Thread~0 then
+    computes the group's scale and zero point, matching PyTorch's \texttt{Quantizer} exactly.
+    Because this runs at the start of each batch, the grid is fitted on the error-compensated weights,
+    as in the reference.
+  \item \textbf{Quantize column $j$}: thread~0 rounds $w_j$ to its 4-bit code $q_j$ and stores the
+    scaled error $e_j = (w_j - \hat{w}_j)/[H^{-1}]_{jj}$ in an error buffer.
+  \item \textbf{In-batch update}: thread $t$ updates column $c_0{+}t \ge j$ of the batch with
+    $w \mathrel{-}= e_j [H^{-1}]_{j,\,c_0+t}$. Steps 1 and 2 repeat for all 128 columns, with a
+    \texttt{\_\_syncthreads} after each step.
+  \item \textbf{Lazy batch update}: threads stride over all columns to the right of the batch and
+    subtract the dot product of the batch's 128 errors with the matching slice of $H^{-1}$.
+\end{enumerate}
+All data stays in global memory. Step~1 runs on one thread and each column needs two block-wide
+barriers, so v0 is mostly serial. These bottlenecks are what v1 addresses. The simplified pseudo code for kernel cuda\_v0 is shown in \ref{alg:cuda-v0}. The optimized kernel in the next section also roughly follows this structure.
+
+\begin{algorithm}[t]
+\caption{GPTQ CUDA kernel v0 (one thread block per row $r$, thread index $t \in [0, 128)$)}
+\label{alg:cuda-v0}
+\begin{algorithmic}[1]
+\Require Weights $W \in \mathbb{R}^{m \times n}$, upper Cholesky factor $U$ of $H^{-1}$, batch size $B = 128$
+\ForAll{rows $r$ \textbf{in parallel}} \Comment{one block per row}
+  \For{$c_0 = 0, B, 2B, \dots < n$} \Comment{lazy batches}
+    \If{groups enabled} \Comment{Step 0: fit the group's grid}
+      \State $(s, z) \gets$ \Call{BlockMinMax}{$W_{r,\,c_0:c_0+B}$}
+    \EndIf
+    \For{$j = c_0$ \textbf{to} $c_0 + B - 1$}
+      \If{$t = 0$} \Comment{Step 1: quantize one column}
+        \State $Q_{rj} \gets \operatorname{clamp}(\lfloor W_{rj}/s \rceil + z,\, 0,\, 15)$
+        \State $e_j \gets \big(W_{rj} - s\,(Q_{rj} - z)\big) / U_{jj}$
+      \EndIf
+      \State \Call{SyncThreads}{}
+      \If{$c_0 + t \ge j$} \Comment{Step 2: update the rest of the batch}
+        \State $W_{r,\,c_0+t} \gets W_{r,\,c_0+t} - e_j \, U_{j,\,c_0+t}$
+      \EndIf
+      \State \Call{SyncThreads}{}
+    \EndFor
+    \For{$k = c_0 + B + t$; $k < n$; $k \mathrel{+}= B$} \Comment{Step 3: lazy batch update}
+      \State $W_{rk} \gets W_{rk} - \sum_{i=0}^{B-1} e_{c_0+i}\, U_{c_0+i,\,k}$
+    \EndFor
+    \State \Call{SyncThreads}{}
+  \EndFor
+\EndFor
+\end{algorithmic}
+\end{algorithm}

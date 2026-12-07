@@ -1,0 +1,7 @@
+% Opener of Section 4 (input right after \section{Low-Bit Inference CUDA Kernels}).
+
+This section describes our low-bit inference kernels. We start from the fused 3-bit kernel released with GPTQ
+(Section~\ref{sec:orig-kernel}) and write three kernels, each testing one of its design choices
+(Section~\ref{sec:versions}). We then fuse the elementwise operations around the linear layers into the fastest
+kernel, build a decoding engine that uses them (Section~\ref{sec:engine}), and extend the kernels to 4-bit weights
+(Section~\ref{sec:fourbit}). We later show in section~\ref{sec:eval-inference} the evaluation of these design choices.

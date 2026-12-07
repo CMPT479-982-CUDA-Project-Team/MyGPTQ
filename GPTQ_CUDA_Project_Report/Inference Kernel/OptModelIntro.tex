@@ -1,0 +1,68 @@
+
+
+We evaluate on two OPT models, \textbf{OPT-6.7B} and \textbf{OPT-13B}. Both are decoder-only transformers built
+from a stack of identical decoder layers (Table~\ref{tab:models}). Each decoder layer contains six linear layers:
+the query, key, value and output projections ($d \to d$ each), and the two MLP layers fc1 ($d \to 4d$) and fc2
+($4d \to d$), where $d$ is the hidden size. These linear layers hold about 97--98\% of each model's parameters, and
+they are the layers GPTQ quantizes. We use 3-bit asymmetric GPTQ weights with one scale and zero point per output
+channel (no grouping). At 3 bits, the linear weights of OPT-13B take 4.7\,GB instead of 25.2\,GB in FP16, so the
+model fits on our 16\,GB GPU, which it could not do in FP16.
+
+\begin{table}[t]
+  \centering
+  \caption{Model architecture and size of the quantized linear layers.}
+  \label{tab:models}
+  \begin{tabular}{|l|r|r|}
+    \hline
+                                    & OPT-6.7B             & OPT-13B                \\ \hline
+    Decoder layers                  & 32                   & 40                     \\ \hline
+    Hidden size $d$                 & 4096                 & 5120                   \\ \hline
+    Attention heads (size)          & 32 (128)             & 40 (128)               \\ \hline
+    MLP width ($4d$)                & 16384                & 20480                  \\ \hline
+    Parameters (in linear layers)   & 6.66\,B (6.44\,B)    & 12.85\,B (12.58\,B)    \\ \hline
+    Linear weights, FP16            & 12.9\,GB             & 25.2\,GB               \\ \hline
+    Linear weights, 3-bit           & 2.42\,GB             & 4.72\,GB               \\ \hline
+  \end{tabular}
+\end{table}
+
+When generating text at batch size 1, each new token multiplies a single activation vector by every weight matrix.
+Each linear layer is therefore a matrix-vector product: every weight is read once per token and used for only one
+multiply-add, so the operation is limited by memory bandwidth, not compute. The time of a linear layer is set by
+how many bytes it moves to and from GPU memory. All measurements in this section are on an NVIDIA RTX 2000 Ada which has 22 SMs, 24\,MB L2 cache size, 16\,GB VRAM, and 224\,GB/s peak memory bandwidth.
+
+\subsection{Why Dequantization Must Happen Inside the Kernel}
+\label{sec:why-fused}
+
+Storing the weights in 3 bits only saves time if the kernel that uses them also reads them in 3 bits. The simplest
+way to run a quantized layer is in two steps. First, unpack the 3-bit codes and dequantize them into a full FP16
+weight matrix in GPU memory. Then run a standard FP16 matrix-vector product on that matrix. This two-step approach
+throws away the benefit of quantization. The first step reads the packed weights and writes an FP16 copy that is
+5.3$\times$ larger, the second step reads that copy back, and the copy is then discarded and rebuilt for the next
+token. For one OPT-6.7B decoder layer, this moves 881\,MB per token: 75.5\,MB of packed weights read, 402.7\,MB of
+FP16 weights written, and the same 402.7\,MB read again. That is more than twice the 402.7\,MB that the unquantized
+FP16 layer reads. It also needs a temporary FP16 buffer as large as the largest layer (134\,MB for fc1).
+
+A fused kernel instead loads each packed word into registers, extracts the codes, dequantizes them and multiplies
+them with the input, all in the same thread. The dequantized weights exist only in registers and never reach GPU
+memory, so the only weight traffic is the 75.5\,MB of packed weights: 11.7$\times$ less than the two-step approach
+and 5.3$\times$ less than FP16. Table~\ref{tab:fusion} compares the approaches for one OPT-6.7B decoder layer. The
+fused 3-bit kernel is 4.9$\times$ faster than the FP16 layer, while even an ideal two-step implementation could be no
+faster than 3.93\,ms per layer, about twice as slow as FP16. Our framework's straightforward PyTorch version of the
+two-step approach, which also passes through an FP32 intermediate, takes 51.9\,ms per layer, or 1.66\,s per token for
+the whole model.
+
+\begin{table}[t]
+  \centering
+  \caption{Weight traffic and time of one OPT-6.7B decoder layer (q, k, v, out\_proj, fc1, fc2) per generated token.
+  The lower bound is the weight traffic divided by the 224\,GB/s peak bandwidth.}
+  \label{tab:fusion}
+  \begin{tabular}{|l|r|r|r|r|}
+    \hline
+    Approach & Weight traffic & Lower bound & Measured & All 32 layers \\ \hline
+    FP16 weights, no quantization      & 402.7\,MB & 1.80\,ms & 1.84\,ms  & 58.9\,ms \\ \hline
+    3-bit, unpack then multiply             & 880.9\,MB & 3.93\,ms & --        & $\geq$125.8\,ms \\ \hline
+
+    3-bit, fused (\texttt{vecquant3matmul\_faster}) & 75.5\,MB  & 0.34\,ms & 0.378\,ms & 12.09\,ms \\ \hline
+  \end{tabular}
+\end{table}
+

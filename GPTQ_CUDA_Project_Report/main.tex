@@ -1,0 +1,120 @@
+\documentclass{article}
+
+% Language setting
+% Replace `english' with e.g. `spanish' to change the document language
+\usepackage[english]{babel}
+
+% Set page size and margins
+% Replace `letterpaper' with `a4paper' for UK/EU standard size
+\usepackage[letterpaper,top=2cm,bottom=2cm,left=3cm,right=3cm,marginparwidth=1.75cm]{geometry}
+
+% Useful packages
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage[colorlinks=true, allcolors=blue]{hyperref}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\title{Project Report: Optimizing GPTQ for Smaller Models}
+\author{You}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+In this project, we implemented and optimized the GPTQ LLM quantization method and quantized-weight inference in PyTorch and CUDA. We compare different implementations and performance across OPT model sizes and show that our optimized implementations achieve higher speed and support larger models compared to baselines, under the target hardware constraints.
+\end{abstract}
+
+\section{Introduction}
+
+Large language models (LLMs) require substantial GPU memory for inference. When model weights exceed available VRAM, inference systems may offload weights to CPU memory, introducing data-transfer overhead. Doing model compression, e.g., quantization, can help us in reducing model size and hence loading it into VRAM with less CPU-GPU offloading or no offloading at all.
+
+GPTQ \cite{frantar2023gptq} is a post-training quantization method that compresses the weights of pre-trained transformer language models with little loss in output accuracy. It quantizes each layer one column at a time, using second-order (Hessian) information from a small calibration dataset to correct the error each rounding step introduces. The original work targets models with hundreds of billions of parameters on data-center GPUs.
+
+In this project, we implemented the GPTQ method with PyTorch and CUDA, with various memory usage and execution speed optimizations. We achieved <what adjective?> speedups in both quantization and inference paths, while supporting up to the OPT-30B model on a GPU with 16GB VRAM. In comparison, the largest OPT model the \href{https://github.com/IST-DASLab/gptq}{official GPTQ repository} can quantize on the same GPU is OPT-13B. We conducted extensive experiments with the RTX 200 Ada and the RTX 5070 ti GPUs across different implementations (including the original GPTQ code) and model sizes. In summary, our project has these three main components:
+
+\begin{itemize}
+  \item The quantization pipeline
+  \item The low-bit inference engine
+  \item Experiments and performance analysis
+\end{itemize}
+
+Our code can be found at \href{https://github.com/CMPT479-982-CUDA-Project-Team/MyGPTQ}{https://github.com/CMPT479-982-CUDA-Project-Team/MyGPTQ}. See Appendix~\ref{sec:appendix-a} for lists of contributions by each team member.
+
+\section{Background}
+
+\subsection{GPTQ}
+
+\begin{figure}
+    \centering
+    \includegraphics[width=0.5\linewidth]{images/gptq_method.png}
+    \caption{GPTQ quantization procedure. Blocks of consecutive columns (bolded) are quantized at a given step, using the inverse Hessian information stored in the Cholesky decomposition, and the remaining weights (blue) are updated at the end of the step. The quantization procedure is applied recursively inside each block: the white middle column is currently being quantized.}
+    \label{fig:gptq_method}
+\end{figure}
+
+For quantization of a single weight matrix $W$, GPTQ first forms the inverse Hessian of a small set (e.g, 128) of input samples and reformulates it with Cholesky decomposition to acquire an upper-triangle matrix ${H^{-1}}$ that contains all calibration information for the entire process.
+It then quantizes one column of $W$ at a time, and calibrates all remaining columns that are not yet quantized, using the Hessian inverse information ${H^{-1}}$.
+
+In practice, for better memory bandwidth utilization, $W$'s columns are divided into batches of a fixed size. The algorithm is applied to $B=128$ columns at a time, keeping updates contained to those columns. Only once a block has been fully processed, global updates are applied to the entire $W$ matrix. See Figure \ref{fig:gptq_method} for an illustration of this Lazy-Batch process.
+
+\input{Background/OPTmodel}
+\input{Background/lowBitInference}
+\input{Background/HDConstraints}
+
+\section{Implementation}
+\label{sec:quant}
+
+
+\subsection{Project Structure}
+
+\input{project_structure}
+
+\subsection{GPTQ PyTorch Baseline}
+
+\input{Quantization/torch}
+
+\subsection{GPTQ CUDA Kernel Baseline (cuda\_v0)}
+
+\input{Quantization/cuda_v0}
+
+\subsection{GPTQ Optimized CUDA Kernel (cuda\_v1)}
+
+\input{Quantization/cuda_v1}
+
+
+
+\section{Low-Bit Inference CUDA Kernels}
+\input{Inference Kernel/intro}
+%\input{Inference Kernel/OptModelIntro}
+\input{Inference Kernel/OrigKernelShortened}
+\input{Inference Kernel/Ourkernels}
+\input{Inference Kernel/engine}
+\input{Inference Kernel/4bit}
+
+\section{Experiments and Results}
+\input{Evaluation/quantization}
+\input{Evaluation/inference}
+\section{Conclusion}
+
+We built an end-to-end GPU-accelerated GPTQ pipeline and a fused 3-bit \& 4-bit inference engine. After applying core GPU optimization techniques such as shared memory tiling, register tiling, LUTs, thread coarsening, kernel fusion, and usage of Tensor Cores, we achieved up to 23× kernel speedup and 3.2×–5.9× end-to-end speedup on CSIL RTX 2000 Ada. Our code supports models from OPT-125M to OPT-30B within 16 GB VRAM and preserves full model accuracy.
+
+
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\newpage
+
+\appendix
+\section{Contribution of Team Members}\label{sec:appendix-a}
+
+\subsection{Project Code}
+
+
+\subsection{Presentation}
+
+
+\subsection{Report}
+
+
+\end{document}
+

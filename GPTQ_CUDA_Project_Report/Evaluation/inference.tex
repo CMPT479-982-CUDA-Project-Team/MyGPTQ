@@ -1,0 +1,101 @@
+% Section 5.3: inference results. Tables tab:versions (from Ourkernels.tex + 4bit.tex) and tab:engine (from
+% engine.tex + 4bit.tex) moved here from Section 4.
+
+\subsection{Low-Bit Inference}
+\label{sec:eval-inference}
+
+All inference experiments run on the RTX 2000 Ada (Section~\ref{sec:hardware}) with OPT-6.7B, quantized by GPTQ to
+3 and 4 bits with one scale and zero point per row of the weight matrix. The reported latencies in this section are medians over repeated calls on random
+weights of each layer shape, cycling through enough copies of the weights that every call reads them from memory
+rather than from the L2 cache; bandwidth is given as a percentage of the 224\,GB/s peak. Decoding times are the
+median time per token at batch size 1 over the first 128 tokens of a C4 validation sequence. Perplexity on these
+128 tokens only checks that our kernels do not change the predictions of the model.
+
+% Setup sources: bench/bench_kernel.py time_us (10 warm-up calls, then 20 repetitions of 200 calls, median, CUDA
+% events; copies = max(2, ceil(4 * L2 / weight bytes))); bench/bench_model.py decode() and bench/engine.py
+% time_engine() (8 warm-up tokens, median per-token time over 128 tokens, 5 rounds); tokens:
+% cache/c4_val_opt_seq2048.pt. Checkpoints: resources/opt-6.7b-w3-g-1 (3-bit), output/opt-6.7b_gptq_cuda_v1_w4_g-1
+% (4-bit, this repo's cuda_v1 pipeline).
+
+\subsubsection{Kernel Performance}
+\label{sec:eval-kernels}
+
+Table~\ref{tab:versions} gives the time of every kernel on the three layer shapes of OPT-6.7B. The original kernel
+already runs at 85--92\% of peak bandwidth, so little time can be gained inside the matrix-vector product itself. V0
+is the only kernel far from the peak (31--78\%, Section~\ref{sec:versions}). V1 and
+V2 come within about 2\,$\mu$s of the original on the $4096 \to 4096$ layers but are 4--7\% slower on fc1 and fc2,
+which is the cost of their FP32 inner loop. V2-orig matches the original within 0.5\% per layer, so its one-launch
+ending costs nothing inside the kernel. In 4 bits, both kernels reach 86--92\% of peak, the same efficiency as in
+3 bits: a decoder layer takes 503\,$\mu$s, 1.33$\times$ the 3-bit time, as expected from weights that are a third
+larger.
+
+\begin{table}[t]
+  \centering
+  \caption{Kernel time on each linear layer of OPT-6.7B (shapes, in $\to$ out: q, k, v, out $4096 \to 4096$; fc1
+  $4096 \to 16384$; fc2 $16384 \to 4096$). Decoder layer: total over its six linear layers.}
+  % "Decoder layer" = 4 * (q, k, v, out) + fc1 + fc2. Settings (T / k_pb): V0 128 threads; V1 and V2 128 / 256;
+  % 3-bit V2-orig 256 / 512; 4-bit V2 128 / 256; 4-bit V2-orig 512 / 1024.
+  \label{tab:versions}
+  \begin{tabular}{|l|c|r|r|r|r|c|}
+    \hline
+             &      & \multicolumn{3}{c|}{Time per call, $\mu$s (\% of peak bandwidth)} & Decoder
+             & Launches  \\ \cline{3-5}
+    Kernel   & Bits & q, k, v, out & fc1          & fc2          & layer, $\mu$s & per layer \\ \hline
+    Original & 3    & 33.0 (85\%)  & 123.4 (91\%) & 122.4 (92\%) & 377.8 & 3        \\ \hline
+    V0       & 3    & 89.6 (31\%)  & 143.7 (78\%) & 353.7 (32\%) & 855.8 & 3        \\ \hline
+    V1       & 3    & 33.8 (83\%)  & 128.8 (87\%) & 127.9 (88\%) & 391.9 & 3        \\ \hline
+    V2       & 3    & 35.1 (80\%)  & 130.1 (86\%) & 131.0 (86\%) & 401.5 & 1        \\ \hline
+    V2-orig  & 3    & 33.1 (85\%)  & 124.1 (91\%) & 122.9 (91\%) & 379.4 & 1        \\ \hline
+    V2       & 4    & 43.7 (86\%)  & 164.3 (91\%) & 165.0 (91\%) & 504.1 & 1        \\ \hline
+    V2-orig  & 4    & 43.4 (86\%)  & 165.7 (90\%) & 163.5 (92\%) & 502.9 & 1        \\ \hline
+  \end{tabular}
+\end{table}
+
+\subsubsection{End-to-End Decoding}
+\label{sec:eval-e2e}
+
+Table~\ref{tab:engine} gives the decoding time of OPT-6.7B. In 3 bits, V1 is 0.48\,ms per token slower than the
+original, which matches its extra kernel time (14.1\,$\mu$s per layer, 0.45\,ms over 32 layers). V2 is slower than V1
+in isolation, yet it decodes 0.44\,ms faster, because it removes two launches per linear layer. V2-orig has both the
+fast inner loop and the one-launch ending, and our engine saves another 0.28\,ms on top of it. In 4 bits, the same steps
+take OPT-6.7B from 19.80\,ms per token with V2 to 19.20\,ms with our engine.
+
+All 3-bit variants give the same perplexity within 0.07 (13.37--13.44), so neither the FP32 inner loop of V1 and V2
+nor the fused ending changes the accuracy. 
+
+\begin{table}[t]
+  \centering
+  \caption{Decoding time of OPT-6.7B at batch size 1, and perplexity on the same 128 tokens.}
+  \label{tab:engine}
+  \begin{tabular}{|c|l|l|r|r|}
+    \hline
+    Bits & Decoding step & Linear kernel             & ms/token       & Perplexity \\ \hline
+    3    & Hugging Face  & Original                  & 16.16          & 13.43      \\ \hline
+    3    & Hugging Face  & V1                        & 16.64          & 13.37      \\ \hline
+    3    & Hugging Face  & V2                        & 16.20          & 13.38      \\ \hline
+    3    & Hugging Face  & V2-orig                   & 15.70          & 13.44      \\ \hline
+    3    & Our engine    & V2-orig + ReLU + residual & \textbf{15.42} & 13.43      \\ \hline
+    4    & Hugging Face  & V2                        & 19.80          & 8.04       \\ \hline
+    4    & Hugging Face  & V2-orig                   & 19.65          & 8.05       \\ \hline
+    4    & Our engine    & V2-orig + ReLU + residual & \textbf{19.20} & 8.05       \\ \hline
+  \end{tabular}
+\end{table}
+
+\subsubsection{Model Sizes}
+\label{sec:eval-sizes}
+
+% TODO: decoding time of OPT-1.3B, 2.7B, 6.7B and 13B (original kernel vs our engine, 3 and 4 bits, FP16 where it
+% fits). Runs pending. Note: d = 2560 (2.7B) is not divisible by k_pb = 1024 (4-bit V2-orig default).
+
+% Sources:
+% - 3-bit kernel times: ../gptq/3bit_quant_kernels/results.txt (bench_kernel.py), best setting per kernel.
+% - 4-bit kernel times: scratch script with bench_kernel.time_us on the (K/8, N) layout (2026-12-06, after commit
+%   67f974c); sweep in experiments/qmv4_coalesced/results.txt.
+% - 3-bit ms/token and ppl: ../gptq/3bit_quant_kernels/model_results.txt (bench_model.py --layer orig / adjLinearV1 /
+%   adjLinear / adjLinearV2Orig); engine 15.42 from engine.py (rounds 15.42-15.43).
+% - 4-bit ms/token and ppl (2026-12-06): bench_model.py --bits 4 --layer adjLinear4 -> 19.80, ppl 8.04;
+%   --layer adjLinearV2Orig4 -> 19.65, ppl 8.05; engine.py --bits 4 -> median 19.20, "ppl HF 8.057, mine 8.052".
+% - Engine vs HF (3-bit): "top-1 agree 128/128, ppl HF 13.430, mine 13.433" (engine.py compare(), 2026-12-06).
+% - 14.1 us: 391.9 - 377.8; x 32 = 0.45 ms (measured 16.64 - 16.16 = 0.48 ms). V2 vs V1: 16.64 - 16.20 = 0.44 ms.
+% - 4-7%: V1 fc1 128.8/123.4 = +4.4%, fc2 +4.5%; V2 fc1 +5.4%, fc2 +7.0%. V2-orig layer 379.4/377.8 = +0.4%.
+% - 4-bit / 3-bit layer: 502.9 / 379.4 = 1.33.

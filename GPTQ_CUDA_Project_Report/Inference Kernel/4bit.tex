@@ -1,0 +1,31 @@
+% Needs in the preamble: nothing beyond the packages of OrigKernelShort.tex.
+
+\subsection{Extension to 4-bit Weights}
+\label{sec:fourbit}
+
+We also developed the V2 and V2-orig kernels to support 4-bit weights. Since four bits divide a 32-bit word evenly, each word holds eight
+codes, two per byte, and no code crosses a word boundary. The V2 loop extracts the eight codes of a word with shifts
+and masks. In V2-orig, the shared table grows from 64 to 256 entries, one per byte (two codes). As in 3 bits, the
+weights are stored transposed, $\frac{K}{8} \times N$, so that the threads of a warp, which own neighbouring output
+columns, read 32 consecutive words in one load. The checkpoint stores them as $N \times \frac{K}{8}$, so we transpose
+them once when the model is loaded. The finishing step is unchanged, including the \texttt{relu} and
+\texttt{residual} flags, so the engine runs the 4-bit model without changes. V2-orig needs larger blocks than in
+3 bits ($T = 512$, $k_\text{pb} = 1024$), because every block builds its own 32\,KB table.
+
+Both 4-bit kernels reach 86--92\% of peak bandwidth, and with our engine OPT-6.7B decodes in 19.20\,ms per
+token in 4 bits, against 15.42\,ms in 3 bits (Section~\ref{sec:eval-inference}).
+% The Results paragraph and Table tab:fourbit moved to Evaluation/inference.tex: the 4-bit kernel rows are in
+% tab:versions and the 4-bit decoding rows in tab:engine.
+
+% Sources for this section (all runs 2026-12-06, MyGPTQ, PATH=../gptq/.venv/bin:$PATH):
+% - Kernels: csrc/qmv4_kernel.cu (qmv4_v2 reads mat[j * N + row]; qmv4_v2_orig reads the 4 words of group g at
+%   mat[(4g + c) * N + row]); layers: bench/bench_model.py MyQ4Linear (transposes qweight.view(int32) from
+%   (out, in/8) to (in/8, out) in __init__), MyQ4LinearV2Orig. Commit 67f974c.
+% - Kernel times: bench_kernel.py has no 4-bit path. Times come from a scratch script that uses its time_us, the same
+%   L2-busting copies and peak (224 GB/s), and random packed words on the (K/8, N) layout. T / k_pb sweep in
+%   experiments/qmv4_coalesced/results.txt (V2-orig: 523 us/layer at 256/512, 503 at 512/1024). 3-bit row: tab:versions.
+% - ms/token and ppl: bench_model.py --bits 4 --layer adjLinear4 -> 19.80, ppl 8.04; --layer adjLinearV2Orig4 ->
+%   19.65, ppl 8.05; engine.py --bits 4 -> "top-1 agree 128/128, ppl HF 8.057, mine 8.052", rounds 19.19-19.21
+%   (median 19.20). The 3-bit ppl on the same 128 tokens is 13.43 (orig) / 13.44 (V2-orig).
+% - 16.1 ms: 502.9 us * 32 = 16.09 ms (19.65 - 16.09 = 3.56 ms outside the kernels, as in 3 bits).
+%   Prediction: 3-bit V2-orig 379.4 us * 32 = 12.14 ms, times 4/3 = 16.2 ms.

@@ -1,0 +1,54 @@
+
+
+
+\subsection{Where Decoding Time Goes}
+\label{sec:where-time}
+
+Table~\ref{tab:orig-kernel} shows the time of the original GPTQ 3-bit kernel, which is fused in this way, on each
+layer shape of both models.
+
+\begin{table}[t]
+  \centering
+  \caption{Original 3-bit kernel (\texttt{vecquant3matmul\_faster}) on each layer shape. Median time over repeated
+  calls, with enough copies of the weights that they do not fit in L2.}
+  \label{tab:orig-kernel}
+  \begin{tabular}{|l|l|r|c|r|r|}
+    \hline
+    Model & Layer & Shape (in $\to$ out) & Per layer & Time & Bandwidth (\% of peak) \\ \hline
+    6.7B & q, k, v, out\_proj         & 4096 $\to$ 4096    & 4   & 33.1\,$\mu$s   & 190\,GB/s (85\%) \\ \hline
+    6.7B & fc1                        & 4096 $\to$ 16384   & 1   & 123.2\,$\mu$s  & 204\,GB/s (91\%) \\ \hline
+    6.7B & fc2                        & 16384 $\to$ 4096   & 1   & 122.3\,$\mu$s  & 206\,GB/s (92\%) \\ \hline
+    6.7B & \textbf{one decoder layer} &                    & 6   & \textbf{377.9\,$\mu$s} & \\ \hline
+    6.7B & \textbf{all 32 layers}     &                    & 192 & \textbf{12.09\,ms}     & \\ \hline
+    13B  & q, k, v, out\_proj         & 5120 $\to$ 5120    & 4   & 49.3\,$\mu$s   & 200\,GB/s (89\%) \\ \hline
+    13B  & fc1                        & 5120 $\to$ 20480   & 1   & 191.4\,$\mu$s  & 205\,GB/s (92\%) \\ \hline
+    13B  & fc2                        & 20480 $\to$ 5120   & 1   & 189.6\,$\mu$s  & 207\,GB/s (92\%) \\ \hline
+    13B  & \textbf{one decoder layer} &                    & 6   & \textbf{578.2\,$\mu$s} & \\ \hline
+    13B  & \textbf{all 40 layers}     &                    & 240 & \textbf{23.13\,ms}     & \\ \hline
+  \end{tabular}
+\end{table}
+
+For OPT-6.7B, a full decoding step with the original kernel in the Hugging Face model takes \textbf{16.16\,ms per
+token}. The 192 quantized matrix-vector products therefore account for about 75\% of the time per token. The
+remaining ${\sim}4.1$\,ms goes to the FP16 output layer (a $50{,}272 \times 4096$ matrix, 412\,MB, roughly 2\,ms at
+the bandwidth we measure), attention over the KV cache, layer norms, and the many small operations around each
+linear layer: bias copies, type casts and residual additions. \textbf{[TODO: OPT-13B end-to-end ms/token.]}
+
+Reading the 3-bit weights at the 224\,GB/s peak takes at least 10.8\,ms per token for OPT-6.7B and 21.1\,ms for
+OPT-13B. The original kernel already runs at 85--92\% of peak, so only about 1.3\,ms (6.7B) and 2.1\,ms (13B) per
+token can be gained inside the matrix-vector kernel itself. That is why the later sections also go after the time
+spent outside it, through kernel fusion (Sections~4--5) and a custom decoding engine (Section~6).
+
+% Sources for the numbers in Section 1:
+% - Architecture: resources/opt-6.7b-w3-g-1/config.json; OPT-13B from its published config.
+% - Table 2: orig kernel on random 3-bit layers, same method as bench/bench_kernel.py (time_us, L2-busting
+%   copies), run 2026-12-05 in MyGPTQ. 6.7B numbers match gptq/3bit_quant_kernels/results.txt within 0.2 us.
+% - 16.16 ms/token: bench/bench_model.py --layer orig (gptq/3bit_quant_kernels/model_results.txt).
+% - Per-layer and per-token sums add isolated kernel times; they are not profiled inside the running model.
+% - Output-layer time (~2 ms) is an estimate: 412 MB / ~205 GB/s.
+% - Table 3 (fusion), measured 2026-12-05 in MyGPTQ on random weights, OPT-6.7B shapes:
+%   FP16 F.linear: 149.3 us (4096x4096), 622.9 us (fc1), 621.6 us (fc2) -> 4*149.3+622.9+621.6 = 1841.7 us/layer.
+%   PyTorch unpack-then-multiply = QuantizedLinearLayerPacked4.forward (4-bit, unpack -> FP32 dequantize -> F.linear):
+%   4220.6 / 17503.4 / 17498.5 us -> 51.88 ms/layer. There is no 3-bit two-step path in the repo.
+%   Fused 3-bit row = Table 2 sums. Ideal two-step traffic = 75.5 (read packed) + 2*402.7 (write+read FP16) MB.
+

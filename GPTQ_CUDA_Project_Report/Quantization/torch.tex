@@ -1,0 +1,47 @@
+We first implemented a PyTorch version of the GPTQ core algorithm (\texttt{gptq\_core.py}), with no customized CUDA kernel, 
+connected to the pipeline in Algorithm~\ref{alg:quantize-model}.
+\texttt{GPTQQuantMethod} requests 128 calibration sequences and creates one
+\texttt{GPTQLayerQuantizer} per linear layer. Each quantizer wraps a \texttt{GPTQ} object:
+\begin{itemize}
+  \item \textbf{Calibration} (\texttt{add\_batch}): accumulates the running Hessian
+    $H = \frac{2}{n}\sum X X^{\top}$ with a single tensor-core \texttt{addmm} that writes FP32 output.
+  \item \textbf{Quantization} (\texttt{quantize}): dampens $H$ by 1\% of its mean diagonal and
+    optionally reorders columns by $\operatorname{diag}(H)$ (act-order). It then takes the upper
+    Cholesky factor of $H^{-1}$ and quantizes $W$ column by column with a min--max asymmetric
+    quantizer, using one scale and zero point per row or per group. After each column, the scaled
+    error is pushed onto the remaining columns of the current 128-column block. Each finished block
+    then updates all later columns in one matrix multiplication (lazy batch update).
+  \item \textbf{Output}: the dequantized weights, the stored per-group scales and zero points, and the
+    group index of each column are turned back into integer codes and returned as a
+    \texttt{QuantizedWeight}.
+\end{itemize}
+% Compared to the official GPTQ code, we have three main optimizations, without changing the algorithm:
+% (1)~the Hessian update is fused into one \texttt{addmm} ($\sim$3.7$\times$ faster);
+% (2)~the upper Cholesky factor of $H^{-1}$ comes from a reversed Cholesky decomposition followed by a
+% triangular solve, which needs 1 extra $H$-sized buffer instead of 3 (9\,GiB less on OPT-30B);
+% (3)~the loss is summed on the GPU, which removes a GPU--CPU synchronization after every column.
+Compared to the official GPTQ code, we made the following optimizations, without changing the algorithm. Performance is measured on RTX 5070 ti.
+\paragraph{Speed.}
+\begin{itemize}
+  \item \textbf{Fused Hessian update.} $H \leftarrow \beta H + \alpha X^\top X$ is one fp16 \texttt{addmm} on the
+        tensor cores with fp32 output, instead of an fp32 matmul followed by a separate scale and add
+        ($\sim$3.7$\times$ faster).
+  \item \textbf{Upper-triangle Hessian.} $H$ is symmetric, so only its upper triangle is accumulated, which halves
+        the FLOPs (38\,ms $\rightarrow$ 19\,ms per sample for the OPT-30B \texttt{fc2} Hessian).
+  \item \textbf{Early-stopping calibration pass.} The forward pass stops once every linear layer in the block has
+        received its input, which skips the \texttt{fc2} matmul ($\sim$1/3 of the block's linear-layer FLOPs).
+  \item \textbf{Cheaper inverse factorization.} The upper Cholesky factor of $H^{-1}$ comes from a reversed Cholesky
+        decomposition and one triangular solve, instead of Cholesky, \texttt{cholesky\_inverse} and a second
+        Cholesky ($\sim$2.3$\times$ faster).
+\end{itemize}
+
+\paragraph{Memory.}
+\begin{itemize}
+  \item The new factorization needs 1 extra $H$-sized buffer instead of 3 (9\,GiB less for OPT-30B's
+        \texttt{fc2}, where the original sequence runs out of memory on our 16\,GB GPU).
+  \item The block-output buffer is allocated only for the second forward pass, after the block's layers are
+        quantized (2.5\,GiB less peak VRAM on OPT-13B).
+  \item Each block is packed to 4 bits as soon as it is quantized (OPT-13B peak host RAM 8.5\,GiB).
+\end{itemize}
+
+Without our custom kernels, these bring end-to-end quantization time from 403\,s to 178\,s for OPT-6.7B and from 763\,s to 320\,s for OPT-13B (4-bit, group size 128), on RTX 5070 ti.

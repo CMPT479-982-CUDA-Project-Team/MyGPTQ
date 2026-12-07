@@ -1,0 +1,50 @@
+% Background 2.3. Built from paragraph 2, Section "Why Dequantization Must Happen Inside the Kernel" and Table 2 of
+% OptModelIntro.tex. The RTX 2000 Ada sentence moved to 2.4 Hardware (label sec:hardware).
+
+\subsection{Low-Bit Inference}
+\label{sec:lowbit}
+
+After quantization, each weight is stored as a $b$-bit integer code $q$, and each row of the weight matrix keeps a
+scale $s$ and a zero point $z$, so that the weight is recovered as $w = s\,(q - z)$. Low-bit inference runs the
+model directly on these codes: the activations stay in FP16, and the weights are dequantized on the fly.
+
+When generating text at batch size 1, each new token multiplies a single activation vector by every weight matrix.
+Each linear layer is therefore a matrix-vector product: every weight is read once per token and used for only one
+multiply-add, so the operation is limited by memory bandwidth, not compute. The time of a linear layer is set by how
+many bytes it moves to and from GPU memory. This is where low-bit weights help. An FP16 weight takes 16 bits and a
+3-bit code takes 3, so the packed weights are $16/3 = 5.3\times$ smaller ($16/4 = 4\times$ in 4 bits).
+
+Storing the weights in 3 bits only saves time if the kernel that uses them also reads them in 3 bits. The simplest
+way to run a quantized layer takes two steps: unpack and dequantize the 3-bit codes into an FP16 copy of the weights
+in GPU memory, then run a standard FP16 matrix-vector product on that copy. This two-step approach throws away the
+benefit of quantization: it reads the packed weights, writes an FP16 copy that is 5.3$\times$ larger, reads that
+copy back, and then discards it and rebuilds it for the next token. For one OPT-6.7B decoder layer, this moves 881\,MB per token: 75.5\,MB of packed weights read, 402.7\,MB of
+FP16 weights written, and the same 402.7\,MB read again. That is more than twice the 402.7\,MB that the unquantized
+FP16 layer reads. It also needs a temporary FP16 buffer as large as the largest layer (134\,MB for fc1).
+
+A fused kernel instead loads each packed word into registers, extracts the codes, dequantizes them and multiplies
+them with the input, all in the same thread. The dequantized weights exist only in registers and never reach GPU
+memory, so the only weight traffic is the 75.5\,MB of packed weights: 11.7$\times$ less than the two-step approach
+and 5.3$\times$ less than FP16. Table~\ref{tab:fusion} compares the approaches for one OPT-6.7B decoder layer. The
+fused 3-bit kernel released with GPTQ (Section~\ref{sec:orig-kernel}) is 4.9$\times$ faster than the FP16 layer,
+while even an ideal two-step implementation could be no faster than 3.93\,ms per layer, about twice as slow as FP16.
+
+\begin{table}[t]
+  \centering
+  \caption{Weight traffic and time per token of one OPT-6.7B decoder layer. Lower bound: traffic / peak bandwidth.}
+  % Peak bandwidth = 224 GB/s (RTX 2000 Ada, Section 2.4). "Layer" = q, k, v, out_proj, fc1, fc2.
+  \label{tab:fusion}
+  \begin{tabular}{|l|r|r|r|r|}
+    \hline
+    Approach & Weight traffic & Lower bound & Measured & All 32 layers \\ \hline
+    FP16 weights, no quantization      & 402.7\,MB & 1.80\,ms & 1.84\,ms  & 58.9\,ms \\ \hline
+    3-bit, unpack then multiply             & 880.9\,MB & 3.93\,ms & --        & $\geq$125.8\,ms \\ \hline
+    3-bit, fused (\texttt{vecquant3matmul\_faster}) & 75.5\,MB  & 0.34\,ms & 0.378\,ms & 12.09\,ms \\ \hline
+  \end{tabular}
+\end{table}
+
+% Scales/zeros: FP32 scale + zero per row = 8 B; rows per layer = 4*4096 + 16384 + 4096 = 36864 -> 0.29 MB = 0.39%
+% of 75.5 MB. Layer bytes: 12 * 4096^2 weights * 2 B = 402.7 MB; * 3/16 = 75.5 MB; * 4/16 = 100.7 MB.
+% Numbers: 402.7 / 75.5 = 5.3x fewer bytes; 880.9 / 75.5 = 11.7x; fc1 buffer 4096 * 16384 * 2 B = 134 MB; 1.84 / 0.378 = 4.9x faster; 3.93 / 1.84 = 2.1x slower than FP16.
+% Dropped from the original: the 51.9 ms/layer (1.66 s/token) PyTorch unpack-then-multiply measurement. It comes
+% from QuantizedLinearLayerPacked4.forward, which is a 4-bit layer, so it does not belong next to 3-bit numbers.

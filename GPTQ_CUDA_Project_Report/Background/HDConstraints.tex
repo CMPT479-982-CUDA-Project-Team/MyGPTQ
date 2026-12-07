@@ -1,0 +1,20 @@
+% Background 2.4. Specs read from torch.cuda.get_device_properties and nvidia-smi on the RTX 2000 Ada (2026-12-06):
+% cc 8.9, 22 SMs, L2 24 MB, 15.6 GiB (16 GB), 128-bit bus at 7001 MHz -> 224 GB/s, 1536 threads / 64K registers /
+% 100 KB shared memory per SM, 70 W power limit.
+% Label used: sec:quant (Section 3, rename to your colleague's label).
+
+\subsection{Hardware}
+\label{sec:hardware}
+
+Our main target is deplying on the NVIDIA RTX 2000 Ada. It's a low budget tier GPU with 22 SMs, 16\,GB
+of memory, a 24\,MB L2 cache and 224\,GB/s peak memory bandwidth. Each SM holds up to 1536 threads, 64K 32-bit
+registers and 100\,KB of shared memory.
+
+
+Two of these properties shape the project. The 16\,GB of memory cannot hold OPT-13B in FP16 (25.2\,GB of linear
+weights alone) and sets the memory budget of the quantization pipeline (Section~\ref{sec:quant}). The 224\,GB/s
+bandwidth sets the speed limit of decoding: reading the 2.42\,GB of 3-bit weights of OPT-6.7B takes at least
+10.8\,ms per token, against 57.6\,ms for its 12.9\,GB of FP16 weights.
+
+% Numbers: 2.42 GB / 224 GB/s = 10.8 ms; 12.9 GB / 224 GB/s = 57.6 ms (= 32 x the per-layer lower bounds of
+% Table tab:fusion, 0.34 ms and 1.80 ms).
