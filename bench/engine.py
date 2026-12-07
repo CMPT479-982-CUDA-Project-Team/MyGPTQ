@@ -72,10 +72,17 @@ def time_engine(engine, ids):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--bits", type=int, default=3, choices=[3, 4])
+    parser.add_argument("--model", default="facebook/opt-6.7b", help="HF name of the model in --ckpt")
+    parser.add_argument("--ckpt", default=None, help="a run folder of this repo (model.pt), any size, 3 or 4 bits; "
+                                                     "default: the 6.7B checkpoints in bench_model.py")
     args = parser.parse_args()
 
     ids = torch.load(TOKENS, weights_only=True)[0, :128].cuda()    # (128,) token ids
-    if args.bits == 4:   # this repo's own 4-bit checkpoint, on my 4-bit v2_orig linears
+    if args.ckpt is not None:   # this repo's checkpoint of any model, on my v2_orig linears of the same bit width
+        model = load_quantized_opt_model(args.model, OPTModelAdapter(), os.path.join(args.ckpt, "model.pt"),
+                                         QuantConfig(bits=args.bits)).to("cuda").eval()
+        swap_layers(model, MyQ4LinearV2Orig if args.bits == 4 else MyQ3LinearV2Orig)
+    elif args.bits == 4:   # this repo's own 4-bit checkpoint, on my 4-bit v2_orig linears
         model = load_quantized_opt_model("facebook/opt-6.7b", OPTModelAdapter(), os.path.join(MODEL_DIR4, "model.pt"),
                                          QuantConfig(bits=4)).to("cuda").eval()
         swap_layers(model, MyQ4LinearV2Orig)
