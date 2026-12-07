@@ -351,9 +351,9 @@ def quantize_model(model: nn.Module, adapter: OPTModelAdapter, method: QuantMeth
     return results
 
 def make_quant4_layer(linear: nn.Linear, cfg: QuantConfig) -> QuantizedLinearLayerPacked4:
-    """An empty QuantizedLinearLayerPacked4 (on the CPU) with the shape and bias of the given linear layer."""
+    """An empty QuantizedLinearLayerPacked4 with the shape and bias of the given linear layer."""
     quantized_layer = QuantizedLinearLayerPacked4(linear.in_features, linear.out_features, group_size=cfg.group_size, use_bias=linear.bias is not None)
-    if linear.bias is not None:
+    if linear.bias is not None and not linear.bias.is_meta:
         quantized_layer.bias.data.copy_(linear.bias.data)
     return quantized_layer
 
@@ -384,22 +384,15 @@ def make_quant4_model_from_quantized_weights(model, adapter: OPTModelAdapter, qu
 def load_quantized_opt_model(model_name, adapter: OPTModelAdapter, checkpoint_path: str, cfg: QuantConfig, cache_dir=None):
     """Load a quantized model from a file. The model must use QuantizedLinearLayerPacked4 layers."""
 
-    # 1. create a blank model with the given architecture
-    model = create_blank_opt_model(model_name, default_dtype=torch.float16, cache_dir=cache_dir)
+    # 1-2. Build the blank quantized architecture on the meta device (0 bytes RAM; avoids allocating the full FP16 model).
+    with torch.device("meta"):
+        model = create_blank_opt_model(model_name, default_dtype=torch.float16, cache_dir=cache_dir)
+        model = model.eval()
+        make_quant4_model(model, adapter, cfg)
 
-    # 2. make the model use quantized layers
-    model = model.eval()
-    # make_quant4_models already takes care of this
-    #layers = find_layers(model, layer_type=nn.Linear)
-    # TODO: use adapter to find the unquantized layers instead of hardcoding the names?
-    #for name in ['model.decoder.project_out', 'model.decoder.project_in', 'lm_head']:
-    #    if name in layers:
-    #        del layers[name]
-    make_quant4_model(model, adapter, cfg)
-
-    # 3. load the quantized model state dict
-    state_dict = torch.load(checkpoint_path, map_location='cpu')
-    model.load_state_dict(state_dict)
+    # 3. Memory-map the checkpoint and assign tensors directly into the meta modules (no 2x RAM spike).
+    state_dict = torch.load(checkpoint_path, map_location='cpu', mmap=True, weights_only=True)
+    model.load_state_dict(state_dict, assign=True)
     model.seqlen = model.config.max_position_embeddings
     return model
 
