@@ -37,10 +37,10 @@ def main():
     args = parser.parse_args()
     kernel_fn = KERNELS[args.kernel]
 
-    if args.bits == 4:   # weights in the repo's saved format, viewed as (N, K/8) int32, 8 codes per word
+    if args.bits == 4:   
         for K, N in [(4096, 4096), (4096, 12288), (4096, 16384), (16384, 4096)]:
             codes, scales, zeros, g_idx, x = generate_random_layer4(K, N)
-            words = pack4(codes)
+            words = pack4(codes).t().contiguous()   # (K/8, N): transposed, the layout the 4-bit kernels read
             ref = reference4(codes, scales, zeros, g_idx, x)
             y = torch.zeros(N, device="cuda")    # the kernel ADDS into y, so start from 0
             if args.kernel in {"v2_4", "v2_orig_4"}:

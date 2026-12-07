@@ -82,17 +82,18 @@ def swap_layers(model, cls):
 
 class MyQ4Linear(nn.Module):
     """A linear layer on my 4-bit v2 kernel: half in, half out, bias inside, one launch.
-    Uses the checkpoint's packed weights as they are: (out, in/2) uint8 viewed as (out, in/8) int32, no repacking."""
+    The checkpoint's packed weights, (out, in/2) uint8 viewed as (out, in/8) int32, are transposed once to (in/8, out),
+    so that the threads of a warp (neighbouring outputs) read consecutive words: coalesced loads."""
 
     def __init__(self, ql):
         super().__init__()
-        self.mat = ql.qweight.view(torch.int32)               # (out, in/8): 8 codes per word, same memory
+        self.mat = ql.qweight.view(torch.int32).t().contiguous()   # (in/8, out): word j of every output is contiguous
         self.scales = ql.scales.float().contiguous()           # (out, 1)
         self.zeros = ql.zeros.float().contiguous()             # (out, 1), a code: w = scale * (code - zero)
         self.bias = ql.bias.half()                             # the kernel reads the bias as half
 
     def forward(self, x):
-        out = torch.empty(self.mat.shape[0], device="cuda", dtype=torch.half)   # rows are outputs here
+        out = torch.empty(self.mat.shape[1], device="cuda", dtype=torch.half)   # columns are outputs
         quant_cuda.qmv4_v2(x.reshape(-1), self.mat, out, self.scales, self.zeros, self.bias, WORKSPACE, COUNTER)
         return out.view(*x.shape[:-1], -1)
 
@@ -101,7 +102,7 @@ class MyQ4LinearV2Orig(MyQ4Linear):
 
     def forward(self, x, out=None, relu=False, residual=False):
         if out is None:   # with residual=True, out must already hold h: the kernel does out += x W + b
-            out = torch.empty(self.mat.shape[0], device="cuda", dtype=torch.half)   # no launch, v2_orig overwrites it
+            out = torch.empty(self.mat.shape[1], device="cuda", dtype=torch.half)   # no launch, v2_orig overwrites it
         quant_cuda.qmv4_v2_orig(x.reshape(-1), self.mat, out, self.scales, self.zeros, self.bias, WORKSPACE, COUNTER, relu=relu, residual=residual)
         return out.view(*x.shape[:-1], -1)
 
