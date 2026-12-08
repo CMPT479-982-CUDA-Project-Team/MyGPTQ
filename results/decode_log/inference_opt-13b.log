@@ -1,0 +1,56 @@
+=== 13b 3-bit HF + orig ===
+round 1: 28.69 ms/token
+round 2: 28.74 ms/token
+round 3: 28.72 ms/token
+round 4: 28.76 ms/token
+round 5: 28.76 ms/token
+NVIDIA RTX 2000 Ada Generation: 28.72 ms/token, ppl 10.24
+=== 13b 3-bit HF + adjLinearV1 ===
+round 1: 30.03 ms/token
+round 2: 30.06 ms/token
+round 3: 30.11 ms/token
+round 4: 30.12 ms/token
+round 5: 30.12 ms/token
+NVIDIA RTX 2000 Ada Generation: 30.08 ms/token, ppl 10.25
+=== 13b 3-bit HF + adjLinear ===
+round 1: 29.07 ms/token
+round 2: 29.16 ms/token
+round 3: 29.12 ms/token
+round 4: 29.16 ms/token
+round 5: 29.20 ms/token
+NVIDIA RTX 2000 Ada Generation: 29.14 ms/token, ppl 10.25
+=== 13b 3-bit HF + adjLinearV2Orig ===
+round 1: 28.54 ms/token
+round 2: 28.49 ms/token
+round 3: 28.50 ms/token
+round 4: 28.55 ms/token
+round 5: 28.56 ms/token
+NVIDIA RTX 2000 Ada Generation: 28.54 ms/token, ppl 10.23
+=== 13b 3-bit Our Engine ===
+top-1 agree 128/128, ppl HF 10.235, mine 10.239
+round 1: 27.91 ms/token
+round 2: 27.91 ms/token
+round 3: 27.95 ms/token
+round 4: 27.97 ms/token
+round 5: 27.95 ms/token
+=== 13b 4-bit HF + adjLinear4 ===
+round 1: 36.57 ms/token
+round 2: 36.57 ms/token
+round 3: 36.54 ms/token
+round 4: 36.58 ms/token
+round 5: 36.56 ms/token
+NVIDIA RTX 2000 Ada Generation: 36.57 ms/token, ppl 7.33
+=== 13b 4-bit HF + adjLinearV2Orig4 ===
+round 1: 37.22 ms/token
+round 2: 37.23 ms/token
+round 3: 37.23 ms/token
+round 4: 37.20 ms/token
+round 5: 37.21 ms/token
+NVIDIA RTX 2000 Ada Generation: 37.22 ms/token, ppl 7.34
+=== 13b 4-bit Our Engine ===
+top-1 agree 128/128, ppl HF 7.333, mine 7.337
+round 1: 36.60 ms/token
+round 2: 36.63 ms/token
+round 3: 36.63 ms/token
+round 4: 36.62 ms/token
+round 5: 36.66 ms/token

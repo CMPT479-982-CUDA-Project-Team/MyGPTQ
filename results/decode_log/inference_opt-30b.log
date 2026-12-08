@@ -1,0 +1,56 @@
+=== 30b 3-bit HF + orig ===
+round 1: 61.27 ms/token
+round 2: 61.45 ms/token
+round 3: 61.39 ms/token
+round 4: 61.41 ms/token
+round 5: 61.45 ms/token
+NVIDIA RTX 2000 Ada Generation: 61.38 ms/token, ppl 7.87
+=== 30b 3-bit HF + adjLinearV1 ===
+round 1: 63.07 ms/token
+round 2: 63.22 ms/token
+round 3: 63.31 ms/token
+round 4: 63.50 ms/token
+round 5: 63.81 ms/token
+NVIDIA RTX 2000 Ada Generation: 63.38 ms/token, ppl 7.86
+=== 30b 3-bit HF + adjLinear ===
+round 1: 63.31 ms/token
+round 2: 63.56 ms/token
+round 3: 64.04 ms/token
+round 4: 64.25 ms/token
+round 5: 64.51 ms/token
+NVIDIA RTX 2000 Ada Generation: 63.87 ms/token, ppl 7.85
+=== 30b 3-bit HF + adjLinearV2Orig ===
+round 1: 61.04 ms/token
+round 2: 61.07 ms/token
+round 3: 61.10 ms/token
+round 4: 61.10 ms/token
+round 5: 61.20 ms/token
+NVIDIA RTX 2000 Ada Generation: 61.11 ms/token, ppl 7.88
+=== 30b 3-bit Our Engine ===
+top-1 agree 127/128, ppl HF 7.879, mine 7.877
+round 1: 60.18 ms/token
+round 2: 60.20 ms/token
+round 3: 60.22 ms/token
+round 4: 60.23 ms/token
+round 5: 60.24 ms/token
+=== 30b 4-bit HF + adjLinear4 ===
+round 1: 78.93 ms/token
+round 2: 79.10 ms/token
+round 3: 79.09 ms/token
+round 4: 79.22 ms/token
+round 5: 79.29 ms/token
+NVIDIA RTX 2000 Ada Generation: 79.05 ms/token, ppl 6.85
+=== 30b 4-bit HF + adjLinearV2Orig4 ===
+round 1: 79.59 ms/token
+round 2: 79.65 ms/token
+round 3: 79.66 ms/token
+round 4: 79.74 ms/token
+round 5: 79.80 ms/token
+NVIDIA RTX 2000 Ada Generation: 79.63 ms/token, ppl 6.84
+=== 30b 4-bit Our Engine ===
+top-1 agree 128/128, ppl HF 6.840, mine 6.838
+round 1: 78.55 ms/token
+round 2: 78.55 ms/token
+round 3: 78.58 ms/token
+round 4: 78.62 ms/token
+round 5: 78.67 ms/token
