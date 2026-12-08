@@ -1,0 +1,24 @@
+% Background 2.2. Built from paragraph 1 and Table 1 of OptModelIntro.tex.
+% Needs a bib entry for OPT, e.g.:
+% @article{zhang2022opt,
+%   title   = {OPT: Open Pre-trained Transformer Language Models},
+%   author  = {Zhang, Susan and Roller, Stephen and Goyal, Naman and Artetxe, Mikel and Chen, Moya and Chen, Shuohui
+%              and Dewan, Christopher and Diab, Mona and Li, Xian and Lin, Xi Victoria and others},
+%   journal = {arXiv preprint arXiv:2205.01068},
+%   year    = {2022}
+% }
+
+\subsection{OPT Models}
+\label{sec:opt}
+
+OPT~\cite{zhang2022opt} is a family of open decoder-only transformer language models, released in sizes from 125M to
+175B parameters. Every model is a stack of identical decoder layers. Each layer applies a layer norm, multi-head
+self-attention and a residual addition, followed by a second layer norm, an MLP (fc1, a ReLU, then fc2) and a second
+residual addition. A layer therefore contains six linear layers: the query, key, value and output projections
+($d \to d$ each), and the two MLP layers fc1 ($d \to 4d$) and fc2 ($4d \to d$), where $d$ is the hidden size. These
+linear layers hold 95--98\% of each model's parameters, and they are the layers GPTQ quantizes. We use OPT-2.7B
+(32 layers, $d = 2560$) and OPT-6.7B (32 layers, $d = 4096$).
+
+% Table tab:models removed to save space; the full version is in the scratchpad copy OPTmodel.with_table.tex.
+% Linear weights (HF configs, weights only): 2.7B 2.52 B params, 5.03 GB FP16, 1.26 GB 4-bit, 0.94 GB 3-bit;
+% 6.7B 6.44 B, 12.9 GB, 3.22 GB, 2.42 GB; 13B 12.58 B, 25.2 GB, 6.29 GB, 4.72 GB.

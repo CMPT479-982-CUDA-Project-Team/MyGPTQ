@@ -28,9 +28,9 @@ In this project, we implemented and optimized the GPTQ LLM quantization method a
 
 Large language models (LLMs) require substantial GPU memory for inference. When model weights exceed available VRAM, inference systems may offload weights to CPU memory, introducing data-transfer overhead. Doing model compression, e.g., quantization, can help us in reducing model size and hence loading it into VRAM with less CPU-GPU offloading or no offloading at all.
 
-GPTQ \cite{frantar2023gptq} is a post-training quantization method that compresses the weights of pre-trained transformer language models with little loss in output accuracy. It quantizes each layer one column at a time, using second-order (Hessian) information from a small calibration dataset to correct the error each rounding step introduces. The original work targets models with hundreds of billions of parameters on data-center GPUs.
+GPTQ~\cite{frantar2023gptq} is a post-training quantization method that compresses the weights of pre-trained transformer language models with little loss in output accuracy. It quantizes each layer one column at a time, using second-order (Hessian) information from a small calibration dataset to correct the error each rounding step introduces. The original work targets models with hundreds of billions of parameters on data-center GPUs.
 
-In this project, we implemented the GPTQ method with PyTorch and CUDA, with various memory usage and execution speed optimizations. We achieved <what adjective?> speedups in both quantization and inference paths, while supporting up to the OPT-30B model on a GPU with 16GB VRAM. In comparison, the largest OPT model the \href{https://github.com/IST-DASLab/gptq}{official GPTQ repository} can quantize on the same GPU is OPT-13B. We conducted extensive experiments with the RTX 200 Ada and the RTX 5070 ti GPUs across different implementations (including the original GPTQ code) and model sizes. In summary, our project has these three main components:
+In this project, we implemented the GPTQ method with PyTorch and CUDA, with various memory usage and execution speed optimizations. We achieved substantial speedups in both quantization and inference paths, while supporting up to the OPT-30B model on a GPU with 16GB VRAM. In comparison, the largest OPT model the \href{https://github.com/IST-DASLab/gptq}{official GPTQ repository} can quantize on the same GPU is OPT-13B. We conducted extensive experiments with the RTX 2000 Ada and the RTX 5070 Ti GPUs across different implementations (including the original GPTQ code) and model sizes. In summary, our project has these three main components:
 
 \begin{itemize}
   \item The quantization pipeline
@@ -56,17 +56,19 @@ It then quantizes one column of $W$ at a time, and calibrates all remaining colu
 
 In practice, for better memory bandwidth utilization, $W$'s columns are divided into batches of a fixed size. The algorithm is applied to $B=128$ columns at a time, keeping updates contained to those columns. Only once a block has been fully processed, global updates are applied to the entire $W$ matrix. See Figure \ref{fig:gptq_method} for an illustration of this Lazy-Batch process.
 
-\input{Background/OPTmodel}
-\input{Background/lowBitInference}
+\input{Background/OPTModelShortened}
+\input{Background/lowBitInferenceShortened}
 \input{Background/HDConstraints}
 
-\section{Implementation}
+% \section{Implementation}
 \label{sec:quant}
 
 
-\subsection{Project Structure}
+\section{Project Structure}
 
 \input{project_structure}
+
+\section{Quantization Implementations}
 
 \subsection{GPTQ PyTorch Baseline}
 
@@ -95,11 +97,11 @@ In practice, for better memory bandwidth utilization, $W$'s columns are divided 
 \input{Evaluation/inference}
 \section{Conclusion}
 
-We built an end-to-end GPU-accelerated GPTQ pipeline and a fused 3-bit \& 4-bit inference engine. After applying core GPU optimization techniques such as shared memory tiling, register tiling, LUTs, thread coarsening, kernel fusion, and usage of Tensor Cores, we achieved up to 23× kernel speedup and 3.2×–5.9× end-to-end speedup on CSIL RTX 2000 Ada. Our code supports models from OPT-125M to OPT-30B within 16 GB VRAM and preserves full model accuracy.
+We built an end-to-end GPU-accelerated GPTQ pipeline and a fused 3-bit \& 4-bit inference engine. After applying core GPU optimization techniques such as shared memory tiling, register tiling, LUTs, thread coarsening, kernel fusion, and usage of Tensor Cores, we achieved up to 19.1$\times$ kernel speedup and 3.2$\times$--7.1$\times$ end-to-end speedup over the official GPTQ repository on CSIL RTX 2000 Ada. Our code supports models from OPT-125M to OPT-30B within 16\,GB VRAM and preserves full model accuracy.
 
 
 
-\bibliographystyle{plain}
+\bibliographystyle{IEEEtran}
 \bibliography{references}
 
 \newpage
@@ -108,12 +110,19 @@ We built an end-to-end GPU-accelerated GPTQ pipeline and a fused 3-bit \& 4-bit 
 \section{Contribution of Team Members}\label{sec:appendix-a}
 
 \subsection{Project Code}
-
+\begin{itemize}
+  \item \textbf{Lu:} Set up reproducible non-root \texttt{uv} environment management for CSIL deployment; ported and integrated \texttt{QuantizationTracker} and atomic \texttt{TimingCSV} (\texttt{src/benchmarkutils.py}, \texttt{tests/test\_benchmarkutils.py}) into \texttt{src/run\_utils.py} for unified VRAM/RAM, timing, profile, and perplexity logging; implemented \texttt{meta}+\texttt{mmap} checkpoint loading in \texttt{src/quant\_common.py} so OPT-30B evaluates cleanly within 31\,GiB host RAM.
+\end{itemize}
 
 \subsection{Presentation}
-
+\begin{itemize}
+  \item \textbf{Lu:} CSIL baseline findings, scaling motivation, quantization benchmark visualizations and tables, cross-GPU comparison (RTX 2000 Ada vs.\ RTX 5070 Ti), next steps, and slide deck assembly.
+\end{itemize}
 
 \subsection{Report}
+\begin{itemize}
+  \item \textbf{Lu:} CSIL system constraints (\texttt{Background/HDConstraints.tex}: non-root toolchain, NFS vs.\ local NVMe storage, 30B memory loading, and thermal throttling), full CSIL quantization benchmarking campaign (OPT-125M through OPT-30B), and performance/memory/Amdahl's-Law analysis (\texttt{Evaluation/quantization.tex}).
+\end{itemize}
 
 
 \end{document}

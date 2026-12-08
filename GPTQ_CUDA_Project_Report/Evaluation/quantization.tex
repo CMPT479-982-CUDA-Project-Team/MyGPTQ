@@ -1,0 +1,92 @@
+\subsection{Quantization}
+\label{sec:eval-quant}
+
+All quantization experiments ran on an idle CSIL RTX 2000 Ada (Section~\ref{sec:hardware}, 16\,GB VRAM, 31\,GiB RAM)
+using 4-bit asymmetric GPTQ (\texttt{groupsize=128}, \texttt{percdamp=0.01}), 128 C4~\cite{raffel2020c4} calibration
+windows, and 256 C4 validation windows (matching \texttt{c4-new} in the official repo). Wall-clock time, CUDA allocator peaks, and host
+RSS were recorded via \texttt{QuantizationTracker} (0.1\,s sampling, \texttt{src/benchmarkutils.py}) alongside our
+CUDA-event stage profiler (\texttt{--profile}).
+
+To obtain clean timings and scale up to OPT-30B on CSIL, three machine adaptations were required:
+(1)~staging Hugging Face caches and checkpoints onto local NVMe (\texttt{/tmp}, with \texttt{HF\_HUB\_OFFLINE=1}),
+because lazy \texttt{.safetensors} \texttt{mmap} over shared CSIL NFS ($\approx$55\,MB/s) injected up to 94.0\,s of
+page-fault stalls into \texttt{blocks[i].to(dev)} on OPT-2.7B (staging cut OPT-125M block-load overhead 61$\times$,
+from 3.92\,s to 0.064\,s);
+(2)~passing \texttt{--offload-acts} for OPT-13B and OPT-30B to keep activation buffers in host RAM; and
+(3)~rebuilding \texttt{load\_quantized\_opt\_model()} using \texttt{torch.device("meta")} and
+\texttt{torch.load(..., mmap=True)} with \texttt{assign=True}, eliminating a 60\,GiB blank-FP16 allocation that
+OOM-killed OPT-30B evaluation on 31\,GiB RAM (loading in 29.6\,s instead).
+
+\subsubsection{End-to-End Performance, Memory, and Accuracy}
+\label{sec:eval-quant-results}
+
+Table~\ref{tab:quant-csil} reports end-to-end quantization time, isolated loop/kernel GPU time, peak memory, and C4
+validation perplexity from OPT-125M to OPT-30B. Table~\ref{tab:quant-stages} shows the GPU stage breakdown for
+\texttt{cuda\_v1}.
+
+\begin{table}[t]
+  \centering
+  \caption{4-bit (\texttt{g128}) GPTQ quantization on CSIL RTX 2000 Ada (local NVMe cache). \textbf{Orig}: official
+  GPTQ repo; \textbf{Torch / v0 / v1}: MyGPTQ.}
+  \label{tab:quant-csil}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{|l|r|r|r|r|c|c|c|r|r|c|}
+    \hline
+    \textbf{Model} & \textbf{Orig} & \textbf{Torch} & \textbf{v0} & \textbf{v1} & \textbf{v1 vs.} & \textbf{Loop / Kernel (s)} & \textbf{v1 Kernel} & \textbf{Peak VRAM} & \textbf{Peak RAM} & \textbf{C4 Val PPL} \\
+                   & (s)           & (s)            & (s)         & (s)         & \textbf{Orig}   & (Torch / v0 / v1)          & (vs.\ T / v0)      & (v1, GiB)          & (v1, GiB)         & (Orig / v1)         \\ \hline
+    OPT-125M       & 50.4          & 12.0           & 7.2         & \textbf{7.1}    & \textbf{7.1$\times$} & 5.60 / 0.33 / \textbf{0.29}    & 19.1$\times$ / 1.1$\times$ & 0.80 & 1.95  & 28.00 / 27.91 \\ \hline
+    OPT-350M       & 142.0         & 35.5           & 23.3        & \textbf{23.0}   & \textbf{6.2$\times$} & 14.38 / 1.43 / \textbf{1.06}   & 13.6$\times$ / 1.4$\times$ & 1.07 & 2.48  & 23.93 / 24.03 \\ \hline
+    OPT-1.3B       & 399.8         & 106.4          & 88.8        & \textbf{83.4}   & \textbf{4.8$\times$} & 29.25 / 10.08 / \textbf{4.87}  & 6.0$\times$ / 2.1$\times$  & 2.20 & 4.98  & 16.43 / 16.41 \\ \hline
+    OPT-2.7B       & 723.5         & 210.0          & 189.4       & \textbf{175.5}  & \textbf{4.1$\times$} & 48.36 / 26.05 / \textbf{10.92} & 4.4$\times$ / 2.4$\times$  & 2.78 & 7.05  & 14.59 / 14.59 \\ \hline
+    OPT-6.7B       & 1567.7        & 500.9          & 520.0       & \textbf{451.8}  & \textbf{3.5$\times$} & 82.54 / 102.86 / \textbf{35.04}& 2.4$\times$ / 2.9$\times$  & 4.70 & 16.10 & 12.85 / 12.86 \\ \hline
+    OPT-13B$^{*}$  & 3037.5$^{\dagger}$ & 1011.3    & 1123.4      & \textbf{945.5}  & \textbf{3.2$\times$} & 146.90 / 256.43 / \textbf{78.27}& 1.9$\times$ / 3.3$\times$ & 4.22 & 26.95 & --- / 12.14   \\ \hline
+    OPT-30B$^{*}$  & OOM           & ---            & ---         & \textbf{2245.0} & ---                  & --- / --- / \textbf{233.55}    & ---                        & 8.25 & 27.13 & --- / 11.50   \\ \hline
+  \end{tabular}%
+  }
+  \vspace{2pt}
+  \begin{flushleft}
+  \footnotesize{$^{*}$With \texttt{--offload-acts}. $^{\dagger}$Official OPT-13B ran on WikiText-2~\cite{merity2017wikitext} (\texttt{g-1}, same
+  $128 \times 2048$ compute); official OPT-30B OOMs on 16\,GB VRAM.}
+  \end{flushleft}
+\end{table}
+
+\begin{table}[t]
+  \centering
+  \caption{GPU stage breakdown for \texttt{cuda\_v1} (\texttt{g128}) on CSIL RTX 2000 Ada. Forward Passes =
+  $(\texttt{calib\_forward} - \texttt{add\_batch}) + \texttt{requant\_forward}$.}
+  \label{tab:quant-stages}
+  \begin{tabular}{|l|r|r|r|r|r|}
+    \hline
+    \textbf{Model} & \textbf{Profiled GPU} & \textbf{Forward Passes} & \textbf{Hessian \texttt{add\_batch}} & \textbf{Cholesky $U$} & \textbf{cuda\_v1 Kernel} \\ \hline
+    OPT-1.3B & 81.4\,s   & 42.5\,s (52.2\%)  & 29.1\,s (35.7\%)  & 4.9\,s (6.1\%)    & \textbf{4.9\,s (6.0\%)}    \\ \hline
+    OPT-6.7B & 444.3\,s  & 205.0\,s (46.2\%) & 161.5\,s (36.4\%) & 42.7\,s (9.6\%)   & \textbf{35.0\,s (7.9\%)}   \\ \hline
+    OPT-13B  & 926.2\,s  & 436.9\,s (47.2\%) & 311.1\,s (33.6\%) & 100.0\,s (10.8\%) & \textbf{78.3\,s (8.5\%)}   \\ \hline
+    OPT-30B  & 2204.8\,s & 946.4\,s (42.9\%) & 712.9\,s (32.3\%) & 311.9\,s (14.1\%) & \textbf{233.6\,s (10.6\%)} \\ \hline
+  \end{tabular}
+\end{table}
+
+\subsubsection{Analysis}
+\label{sec:eval-quant-analysis}
+
+\textbf{Kernel scaling (\texttt{v0} vs.\ \texttt{v1}).} On small models, PyTorch's column loop is launch-bound, so
+fusing it into \texttt{cuda\_v0} yields up to 17.0$\times$ speedup (OPT-125M). On large layers (OPT-6.7B and 13B),
+however, \texttt{cuda\_v0} falls \emph{behind} PyTorch (102.9\,s vs.\ 82.5\,s on 6.7B; 256.4\,s vs.\ 146.9\,s on 13B)
+because every row redundantly reloads trailing $U$ from global memory, saturating the RTX 2000 Ada's 224\,GB/s DRAM
+bandwidth where PyTorch uses cuBLAS GEMM. Packing upper-triangular $U$ into 41\,KB of shared memory and tiling Step~3
+across 8 rows in registers makes \texttt{cuda\_v1} 2.9--3.3$\times$ faster than \texttt{cuda\_v0} on 6.7B--13B and
+1.9--19.1$\times$ faster than PyTorch across all sizes (scaling to 5.7$\times$ on the higher-bandwidth RTX~5070~Ti for
+OPT-6.7B).
+
+\textbf{End-to-end speedup and Amdahl's Law.} Stacking Tensor-Core \texttt{addmm}, \texttt{cholesky\_inverse\_upper}
+($\approx$2$\times$ faster Cholesky: 85.1\,s $\rightarrow$ 42.7\,s on OPT-6.7B), and \texttt{cuda\_v1} delivers
+\textbf{3.2--7.1$\times$} end-to-end speedups over the official GPTQ repo (OPT-6.7B: 26.1\,min $\rightarrow$ 7.5\,min;
+OPT-13B: 50.6\,min $\rightarrow$ 15.8\,min). As Table~\ref{tab:quant-stages} shows, the \texttt{cuda\_v1} kernel is
+now only \textbf{6.0--10.6\%} of GPU time; forward passes (43--52\%), \texttt{add\_batch} (32--36\%), and $O(d^3)$
+Cholesky (6--14\%) dominate, limiting further whole-model gains from kernel tuning alone.
+
+\textbf{Memory, accuracy, and thermals.} Per-block packing and in-place Cholesky cut OPT-6.7B peak VRAM from 8.15\,GiB
+to \textbf{4.70\,GiB} and let OPT-30B quantize in 37.4\,min at \textbf{8.25\,GiB} VRAM and \textbf{27.13\,GiB} host
+RAM. C4 validation perplexity matches the official repo within $\pm 0.01$--$0.10$\,PPL across 125M--6.7B and reaches
+12.14 on OPT-13B and \textbf{11.50} on OPT-30B, while \texttt{dequant\_4bit\_half} cuts OPT-6.7B evaluation time
+2.4$\times$ (596.7\,s $\rightarrow$ 246.3\,s). Finally, during sustained 13B/30B sweeps, the 70\,W blower GPU reaches
+$\approx$87$^\circ$C and engages thermal clock throttling, slightly reducing throughput relative to short cool runs.

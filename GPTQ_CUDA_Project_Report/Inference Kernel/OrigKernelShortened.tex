@@ -61,20 +61,16 @@ multiplied with the input in registers and are never written to memory (Algorith
 
 \paragraph{Half precision arithmetic.}
 Dequantization and the multiply-add both use \texttt{half2} instructions, which operate on two FP16 values at
-once, so one \texttt{hfma2} dequantizes two weights and a second one multiplies them by two inputs and adds both
-products to the running sum. Half precision does not reduce the weight traffic: the weights are read in 3 bits in
-any case. It reduces the amount of arithmetic. Each 4-byte word carries $10\frac{2}{3}$ weights, against 2 for an
-FP16 matrix, so the kernel has about five times more weights to unpack and multiply per byte read than an FP16
-matrix-vector product. Pairing the operations halves the number of instructions needed to keep up with memory.
-Accumulating many products in FP16 would lose precision, so each lane sums only 16 products in FP16 before the
-pair is converted and added to an FP32 accumulator.
+once: one \texttt{hfma2} dequantizes two weights, and a second multiplies them by two inputs and adds both products
+to the running sum. This halves the arithmetic instructions, which matters because each packed word carries five
+times more weights than in an FP16 matrix. To limit the loss of precision, each lane sums only 16 products in FP16
+before adding them to an FP32 accumulator.
 
 \paragraph{Atomic additions.}
 Because the input dimension is split across $\frac{K}{256}$ blocks, each output $y[n]$ is the sum of
-$\frac{K}{256}$ partial sums from different blocks (16 for layers with 4096 inputs, 64 for fc2 of OPT-6.7B), and
-\texttt{atomicAdd} lets these blocks add into $y[n]$ at the same time without losing any of them. The cost is that
-the output must be an FP32 buffer that already holds its starting value, so in the model each linear layer takes
-\textbf{three launches: copying the bias into $y$, the kernel itself, and casting $y$ back to FP16}.
+$\frac{K}{256}$ partial sums, which the blocks add with \texttt{atomicAdd}. The output must therefore be an FP32
+buffer that already holds its starting value, so in the model each linear layer takes \textbf{three launches:
+copying the bias into $y$, the kernel itself, and casting $y$ back to FP16}.
 
 % TODO: closing paragraph on what this design costs (atomics + the extra launches -> V1/V2; the shared table
 % rebuilt by every block -> V2), backed by Nsight Compute numbers.

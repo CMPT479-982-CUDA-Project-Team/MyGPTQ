@@ -1,0 +1,38 @@
+% Background 2.3. Built from paragraph 2, Section "Why Dequantization Must Happen Inside the Kernel" and Table 2 of
+% OptModelIntro.tex. The RTX 2000 Ada sentence moved to 2.4 Hardware (label sec:hardware).
+
+\subsection{Low-Bit Inference}
+\label{sec:lowbit}
+
+After quantization, each weight is stored as a $b$-bit integer code $q$, and each row of the weight matrix keeps a
+scale $s$ and a zero point $z$, so that the weight is recovered as $w = s\,(q - z)$. Low-bit inference runs the
+model directly on these codes: the activations stay in FP16, and the weights are dequantized on the fly.
+
+At batch size 1, each new token multiplies one activation vector by every weight matrix, so each linear layer reads
+every weight once per token and its time is set by the bytes it reads. 3-bit weights are 5.3$\times$ smaller than
+FP16 (4$\times$ in 4 bits), but only if the kernel reads them packed. Dequantizing them first into an FP16 copy in
+GPU memory and reading that copy back costs more than the FP16 layer itself: 881\,MB instead of 403\,MB per OPT-6.7B
+decoder layer (Table~\ref{tab:fusion}). A fused kernel dequantizes in registers instead, so it reads only the
+75.5\,MB of packed weights: the fused 3-bit kernel released with GPTQ (Section~\ref{sec:orig-kernel}) is
+4.9$\times$ faster than the FP16 layer.
+
+\begin{table}[t]
+  \centering
+  \caption{Weight traffic and time per token of one OPT-6.7B decoder layer. Lower bound: traffic / peak bandwidth.}
+  % Peak bandwidth = 224 GB/s (RTX 2000 Ada, Section 2.4). "Layer" = q, k, v, out_proj, fc1, fc2.
+  \label{tab:fusion}
+  \begin{tabular}{|l|r|r|r|r|}
+    \hline
+    Approach & Weight traffic & Lower bound & Measured & All 32 layers \\ \hline
+    FP16 weights, no quantization      & 402.7\,MB & 1.80\,ms & 1.84\,ms  & 58.9\,ms \\ \hline
+    3-bit, unpack then multiply             & 880.9\,MB & 3.93\,ms & --        & $\geq$125.8\,ms \\ \hline
+    3-bit, fused (\texttt{vecquant3matmul\_faster}) & 75.5\,MB  & 0.34\,ms & 0.378\,ms & 12.09\,ms \\ \hline
+  \end{tabular}
+\end{table}
+
+% Scales/zeros: FP32 scale + zero per row = 8 B; rows per layer = 4*4096 + 16384 + 4096 = 36864 -> 0.29 MB = 0.39%
+% of 75.5 MB. Layer bytes: 12 * 4096^2 weights * 2 B = 402.7 MB; * 3/16 = 75.5 MB; * 4/16 = 100.7 MB.
+% 881 MB = 75.5 read + 402.7 written + 402.7 read back.
+% Numbers: 402.7 / 75.5 = 5.3x fewer bytes; 880.9 / 75.5 = 11.7x; fc1 buffer 4096 * 16384 * 2 B = 134 MB; 1.84 / 0.378 = 4.9x faster; 3.93 / 1.84 = 2.1x slower than FP16.
+% Dropped from the original: the 51.9 ms/layer (1.66 s/token) PyTorch unpack-then-multiply measurement. It comes
+% from QuantizedLinearLayerPacked4.forward, which is a 4-bit layer, so it does not belong next to 3-bit numbers.

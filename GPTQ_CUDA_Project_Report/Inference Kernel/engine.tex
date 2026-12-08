@@ -4,41 +4,36 @@
 \label{sec:engine}
 
 With V2-orig, the 192 quantized matrix-vector products of OPT-6.7B take about 12.1\,ms of the 15.70\,ms per token
-(379.4\,$\mu$s per decoder layer in Table~\ref{tab:versions}). The remaining 3.6\,ms goes to the rest of each
-decoder layer (the layer norms, attention over the KV cache, and the small elementwise operations around the linear
-layers), to the FP16 output layer, and to the overhead of the Hugging Face forward pass. We target two of these:
-the elementwise operations, each of which costs a separate launch to read and write a single vector, and the
-framework overhead.
+(Table~\ref{tab:versions}). The remaining 3.6\,ms goes to the rest of each decoder layer, the output layer and the
+Hugging Face forward pass. We target two parts of it: the elementwise operations around the linear layers, each a
+separate launch, and the framework overhead.
 
 \paragraph{Fused epilogue and decoding engine.}
-In each OPT decoder layer (Section~\ref{sec:opt}), three linear layers are followed by an elementwise operation: fc1 by the ReLU, and
-out\_proj and fc2 by a residual addition. In V2, the last block of each column tile already finishes the output by
-adding the bias, so it can apply these operations too. We added two flags to this epilogue: \texttt{relu}
-writes $\max(0,\ xW + b)$, the activation after fc1, and \texttt{residual} writes $h + (xW + b)$ into the hidden
-state $h$ in place, the residual addition after out\_proj and fc2. Together they remove three elementwise launches
-per decoder layer, 96 per token. The Hugging Face OPT layer cannot use these flags, since it applies the ReLU and
-the residual additions itself, so we wrote our own batch-1 decoding step (Algorithm~\ref{alg:engine}), which also
-replaces the general Hugging Face forward pass. It reuses
-the loaded weights, runs every linear layer on V2-orig with the flags set, keeps the keys and values in a static
-FP16 cache allocated once for 2048 positions (1.07\,GB), and computes attention per head as two batched products
+In each OPT decoder layer (Section~\ref{sec:opt}), fc1 is followed by a ReLU, and out\_proj and fc2 by a residual
+addition. The last block of each column tile in V2 already finishes the output by adding the bias, so we added two
+flags to this epilogue: \texttt{relu} writes $\max(0,\ xW + b)$, and \texttt{residual} writes $h + (xW + b)$ into
+the hidden state $h$ in place. This removes three launches per decoder layer, 96 per token. The Hugging Face layer
+applies these operations itself, so we wrote our own batch-1 decoding step: it runs every linear layer on V2-orig
+with the flags set, keeps the keys and values in a static FP16 cache allocated once, and computes attention per head
 with a softmax in FP32.
 
-\begin{algorithm}[t]
-  \caption{One decoder layer of our engine, for the token at position $t$. $K_c$ and $V_c$ are the static key and
-  value caches of the layer, and $d_h$ is the head size.}
-  \label{alg:engine}
-  \begin{algorithmic}[1]
-    \State $y \gets \mathrm{LayerNorm}_1(h)$
-    \State $q \gets \mathrm{q\_proj}(y) / \sqrt{d_h}$
-    \State $K_c[t] \gets \mathrm{k\_proj}(y)$; \quad $V_c[t] \gets \mathrm{v\_proj}(y)$
-      \Comment{write into the static cache}
-    \State $p \gets \mathrm{softmax}(K_c[0..t]\, q)$ \Comment{per head, in FP32}
-    \State $h \gets h + \mathrm{out\_proj}(p\, V_c[0..t])$ \Comment{\texttt{residual}: fused into the kernel}
-    \State $y \gets \mathrm{LayerNorm}_2(h)$
-    \State $u \gets \max(0,\ \mathrm{fc1}(y))$ \Comment{\texttt{relu}: fused into the kernel}
-    \State $h \gets h + \mathrm{fc2}(u)$ \Comment{\texttt{residual}: fused into the kernel}
-  \end{algorithmic}
-\end{algorithm}
+% Algorithm alg:engine, commented out to save space (uncomment to restore):
+% \begin{algorithm}[t]
+%   \caption{One decoder layer of our engine, for the token at position $t$. $K_c$ and $V_c$ are the static key and
+%   value caches of the layer, and $d_h$ is the head size.}
+%   \label{alg:engine}
+%   \begin{algorithmic}[1]
+%     \State $y \gets \mathrm{LayerNorm}_1(h)$
+%     \State $q \gets \mathrm{q\_proj}(y) / \sqrt{d_h}$
+%     \State $K_c[t] \gets \mathrm{k\_proj}(y)$; \quad $V_c[t] \gets \mathrm{v\_proj}(y)$
+%       \Comment{write into the static cache}
+%     \State $p \gets \mathrm{softmax}(K_c[0..t]\, q)$ \Comment{per head, in FP32}
+%     \State $h \gets h + \mathrm{out\_proj}(p\, V_c[0..t])$ \Comment{\texttt{residual}: fused into the kernel}
+%     \State $y \gets \mathrm{LayerNorm}_2(h)$
+%     \State $u \gets \max(0,\ \mathrm{fc1}(y))$ \Comment{\texttt{relu}: fused into the kernel}
+%     \State $h \gets h + \mathrm{fc2}(u)$ \Comment{\texttt{residual}: fused into the kernel}
+%   \end{algorithmic}
+% \end{algorithm}
 
 Together, the fused epilogue and the engine bring OPT-6.7B to 15.42\,ms per token, 4.6\% faster than the
 original kernel, with the same predictions as the Hugging Face model (Section~\ref{sec:eval-e2e}).

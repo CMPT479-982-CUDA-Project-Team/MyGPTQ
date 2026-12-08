@@ -10,54 +10,75 @@ Quantizaiton methods are abstracted into 2 protocols:
     \item \textbf{QuantMethod}, the factory \& strategy interface that creates and configures specialized LayerQuantizer instances for layers.
 \end{itemize}
 
+% \begin{algorithm}[t]
+% \caption{Block-wise post-training quantization of a transformer LLM}
+% \label{alg:quantize-model}
+% \begin{algorithmic}[1]
+% \Require Model with transformer blocks $B_1, \dots, B_L$; quantization method $\mathcal{Q}$;
+%          calibration set $\mathcal{D}$ of $N$ sequences; config $c = (b, \text{sym}, g)$
+%          \Comment{bits, symmetric?, group size}
+% \Ensure Quantized weights $\{(Q_\ell, s_\ell, z_\ell)\}$ for every linear layer $\ell$
+
+% \If{$\mathcal{Q}$ needs calibration} \Comment{optional}
+%     \State $X = \{X_n\}_{n=1}^{N} \gets \Call{CaptureBlockInputs}{\mathcal{D}}$
+%            \Comment{run embeddings, intercept the input of $B_1$}
+% \EndIf
+
+% \For{$i = 1$ \textbf{to} $L$} \Comment{one block at a time on the GPU}
+%     \State Move $B_i$ to GPU; $\mathcal{S}_i \gets$ linear sublayers of $B_i$
+%            \Comment{$W_q, W_k, W_v, W_o, W_{\text{fc1}}, W_{\text{fc2}}$}
+
+%     \ForAll{$\ell \in \mathcal{S}_i$} \Comment{\textbf{Step A:} create quantizers}
+%         \State $q_\ell \gets \mathcal{Q}.\Call{ForLayer}{c, \ell}$
+%     \EndFor
+
+%     \If{$\mathcal{Q}$ needs calibration} \Comment{\textbf{Step B:} collect calibration data (optional)}
+%         \State Register a forward hook on each $\ell \in \mathcal{S}_i$:
+%                $q_\ell.\Call{AddBatch}{x_\ell, y_\ell}$
+%                \Comment{e.g.\ GPTQ: $H_\ell \mathrel{+}= x_\ell x_\ell^{\top}$}
+%         \For{$n = 1$ \textbf{to} $N$}
+%             \State $B_i(X_n)$ \Comment{outputs discarded, only the hooks matter}
+%         \EndFor
+%         \State Remove hooks
+%     \EndIf
+
+%     \ForAll{$\ell \in \mathcal{S}_i$} \Comment{\textbf{Step C:} quantize layers}
+%         \State $(Q_\ell, s_\ell, z_\ell) \gets q_\ell.\Call{QuantizeLayer}{W_\ell}$
+%                \Comment{$b$-bit codes, per-group scale and zero}
+%         \State $W_\ell \gets s_\ell \odot (Q_\ell - z_\ell)$
+%                \Comment{write dequantized weights back into $B_i$}
+%         \State Store $(Q_\ell, s_\ell, z_\ell)$, or pack into a 4-bit layer
+%     \EndFor
+
+%     \If{$\mathcal{Q}$ needs calibration} \Comment{\textbf{Step D:} propagate inputs (optional)}
+%         \For{$n = 1$ \textbf{to} $N$}
+%             \State $X_n \gets B_i(X_n)$ \Comment{uses the \emph{quantized} block}
+%         \EndFor
+%     \EndIf
+%     \State Move $B_i$ back to CPU and free $\{q_\ell\}$
+% \EndFor
+% \State \Return $\{(Q_\ell, s_\ell, z_\ell)\}$
+% \end{algorithmic}
+% \end{algorithm}
 \begin{algorithm}[t]
-\caption{Block-wise post-training quantization of a transformer LLM}
+\caption{Block-wise post-training quantization of a transformer LLM.
+         $^\dagger$Only for methods that need calibration (e.g.\ GPTQ).}
 \label{alg:quantize-model}
 \begin{algorithmic}[1]
-\Require Model with transformer blocks $B_1, \dots, B_L$; quantization method $\mathcal{Q}$;
-         calibration set $\mathcal{D}$ of $N$ sequences; config $c = (b, \text{sym}, g)$
-         \Comment{bits, symmetric?, group size}
-\Ensure Quantized weights $\{(Q_\ell, s_\ell, z_\ell)\}$ for every linear layer $\ell$
-
-\If{$\mathcal{Q}$ needs calibration} \Comment{optional}
-    \State $X = \{X_n\}_{n=1}^{N} \gets \Call{CaptureBlockInputs}{\mathcal{D}}$
-           \Comment{run embeddings, intercept the input of $B_1$}
-\EndIf
-
-\For{$i = 1$ \textbf{to} $L$} \Comment{one block at a time on the GPU}
-    \State Move $B_i$ to GPU; $\mathcal{S}_i \gets$ linear sublayers of $B_i$
-           \Comment{$W_q, W_k, W_v, W_o, W_{\text{fc1}}, W_{\text{fc2}}$}
-
-    \ForAll{$\ell \in \mathcal{S}_i$} \Comment{\textbf{Step A:} create quantizers}
-        \State $q_\ell \gets \mathcal{Q}.\Call{ForLayer}{c, \ell}$
+\Require Blocks $B_1,\dots,B_L$; method $\mathcal{Q}$; calibration set $\mathcal{D}$ of $N$ sequences;
+         config $c=(b,\text{sym},g)$ \Comment{bits, symmetric?, group size}
+\Ensure $(Q_\ell, s_\ell, z_\ell)$ for every linear layer $\ell$
+\State $\{X_n\}_{n=1}^{N} \gets$ inputs of $B_1$ on $\mathcal{D}$ \Comment{$^\dagger$run embeddings only}
+\For{$i = 1$ \textbf{to} $L$} \Comment{one block on the GPU at a time}
+    \State $\mathcal{S}_i \gets$ linear layers of $B_i$;\; $q_\ell \gets \mathcal{Q}.\Call{ForLayer}{c,\ell}$ for all $\ell \in \mathcal{S}_i$
+    \State Run $B_i(X_n)$ for all $n$, hooking $q_\ell.\Call{AddBatch}{x_\ell, y_\ell}$
+           \Comment{$^\dagger$e.g.\ $H_\ell \mathrel{+}= x_\ell x_\ell^{\top}$}
+    \ForAll{$\ell \in \mathcal{S}_i$}
+        \State $(Q_\ell, s_\ell, z_\ell) \gets q_\ell.\Call{QuantizeLayer}{W_\ell}$;\;
+               $W_\ell \gets s_\ell \odot (Q_\ell - z_\ell)$
     \EndFor
-
-    \If{$\mathcal{Q}$ needs calibration} \Comment{\textbf{Step B:} collect calibration data (optional)}
-        \State Register a forward hook on each $\ell \in \mathcal{S}_i$:
-               $q_\ell.\Call{AddBatch}{x_\ell, y_\ell}$
-               \Comment{e.g.\ GPTQ: $H_\ell \mathrel{+}= x_\ell x_\ell^{\top}$}
-        \For{$n = 1$ \textbf{to} $N$}
-            \State $B_i(X_n)$ \Comment{outputs discarded, only the hooks matter}
-        \EndFor
-        \State Remove hooks
-    \EndIf
-
-    \ForAll{$\ell \in \mathcal{S}_i$} \Comment{\textbf{Step C:} quantize layers}
-        \State $(Q_\ell, s_\ell, z_\ell) \gets q_\ell.\Call{QuantizeLayer}{W_\ell}$
-               \Comment{$b$-bit codes, per-group scale and zero}
-        \State $W_\ell \gets s_\ell \odot (Q_\ell - z_\ell)$
-               \Comment{write dequantized weights back into $B_i$}
-        \State Store $(Q_\ell, s_\ell, z_\ell)$, or pack into a 4-bit layer
-    \EndFor
-
-    \If{$\mathcal{Q}$ needs calibration} \Comment{\textbf{Step D:} propagate inputs (optional)}
-        \For{$n = 1$ \textbf{to} $N$}
-            \State $X_n \gets B_i(X_n)$ \Comment{uses the \emph{quantized} block}
-        \EndFor
-    \EndIf
-    \State Move $B_i$ back to CPU and free $\{q_\ell\}$
+    \State $X_n \gets B_i(X_n)$ for all $n$ \Comment{$^\dagger$through the \emph{quantized} block}
 \EndFor
-\State \Return $\{(Q_\ell, s_\ell, z_\ell)\}$
 \end{algorithmic}
 \end{algorithm}
 

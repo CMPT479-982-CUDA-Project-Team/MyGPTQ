@@ -4,12 +4,11 @@
 \subsection{Low-Bit Inference}
 \label{sec:eval-inference}
 
-All inference experiments run on the RTX 2000 Ada (Section~\ref{sec:hardware}) with OPT-6.7B, quantized by GPTQ to
-3 and 4 bits with one scale and zero point per row of the weight matrix. The reported latencies in this section are medians over repeated calls on random
-weights of each layer shape, cycling through enough copies of the weights that every call reads them from memory
-rather than from the L2 cache; bandwidth is given as a percentage of the 224\,GB/s peak. Decoding times are the
-median time per token at batch size 1 over the first 128 tokens of a C4 validation sequence. Perplexity on these
-128 tokens only checks that our kernels do not change the predictions of the model.
+All inference experiments run on the RTX 2000 Ada (Section~\ref{sec:hardware}) with OPT-6.7B unless stated
+otherwise, quantized by GPTQ to 3 and 4 bits with one scale and zero point per row. Kernel times are medians of
+repeated calls on random weights, cycled through enough copies that every call reads them from memory, not from the
+L2 cache. Decoding times are medians per token at batch size 1 over 128 C4 validation tokens, on which we also
+compute the perplexity to check that our kernels keep the predictions of the model.
 
 % Setup sources: bench/bench_kernel.py time_us (10 warm-up calls, then 20 repetitions of 200 calls, median, CUDA
 % events; copies = max(2, ceil(4 * L2 / weight bytes))); bench/bench_model.py decode() and bench/engine.py
@@ -20,14 +19,11 @@ median time per token at batch size 1 over the first 128 tokens of a C4 validati
 \subsubsection{Kernel Performance}
 \label{sec:eval-kernels}
 
-Table~\ref{tab:versions} gives the time of every kernel on the three layer shapes of OPT-6.7B. The original kernel
-already runs at 85--92\% of peak bandwidth, so little time can be gained inside the matrix-vector product itself. V0
-is the only kernel far from the peak (31--78\%, Section~\ref{sec:versions}). V1 and
-V2 come within about 2\,$\mu$s of the original on the $4096 \to 4096$ layers but are 4--7\% slower on fc1 and fc2,
-which is the cost of their FP32 inner loop. V2-orig matches the original within 0.5\% per layer, so its one-launch
-ending costs nothing inside the kernel. In 4 bits, both kernels reach 86--92\% of peak, the same efficiency as in
-3 bits: a decoder layer takes 503\,$\mu$s, 1.33$\times$ the 3-bit time, as expected from weights that are a third
-larger.
+Table~\ref{tab:versions} gives the kernel times. The original kernel already runs at 85--92\% of peak bandwidth, so
+little can be gained inside the matrix-vector product itself. V1 and V2 are 4--7\% slower on fc1 and fc2, the cost of
+their FP32 inner loop, while V2-orig matches the original within 0.5\% per layer, so its one-launch ending costs
+nothing inside the kernel. In 4 bits, both kernels reach 86--92\% of peak, and a decoder layer takes 1.33$\times$
+the 3-bit time, as expected from weights that are a third larger.
 
 \begin{table}[t]
   \centering
@@ -54,14 +50,11 @@ larger.
 \subsubsection{End-to-End Decoding}
 \label{sec:eval-e2e}
 
-Table~\ref{tab:engine} gives the decoding time of OPT-6.7B. In 3 bits, V1 is 0.48\,ms per token slower than the
-original, which matches its extra kernel time (14.1\,$\mu$s per layer, 0.45\,ms over 32 layers). V2 is slower than V1
-in isolation, yet it decodes 0.44\,ms faster, because it removes two launches per linear layer. V2-orig has both the
-fast inner loop and the one-launch ending, and our engine saves another 0.28\,ms on top of it. In 4 bits, the same steps
-take OPT-6.7B from 19.80\,ms per token with V2 to 19.20\,ms with our engine.
-
-All 3-bit variants give the same perplexity within 0.07 (13.37--13.44), so neither the FP32 inner loop of V1 and V2
-nor the fused ending changes the accuracy. 
+Table~\ref{tab:engine} gives the decoding times. In 3 bits, V1 is 0.48\,ms per token slower than the original,
+which matches its extra kernel time (14.1\,$\mu$s per layer, 0.45\,ms over 32 layers). V2 is slower than V1 in
+isolation, yet it decodes 0.44\,ms faster because it removes two launches per linear layer, and our engine saves
+another 0.28\,ms over V2-orig. All 3-bit variants give the same perplexity within 0.07, so neither the FP32 inner
+loop nor the fused ending changes the accuracy.
 
 \begin{table}[t]
   \centering

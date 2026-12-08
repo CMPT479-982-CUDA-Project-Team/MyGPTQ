@@ -5,15 +5,13 @@ connected to the pipeline in Algorithm~\ref{alg:quantize-model}.
 \begin{itemize}
   \item \textbf{Calibration} (\texttt{add\_batch}): accumulates the running Hessian
     $H = \frac{2}{n}\sum X X^{\top}$ with a single tensor-core \texttt{addmm} that writes FP32 output.
-  \item \textbf{Quantization} (\texttt{quantize}): dampens $H$ by 1\% of its mean diagonal and
-    optionally reorders columns by $\operatorname{diag}(H)$ (act-order). It then takes the upper
-    Cholesky factor of $H^{-1}$ and quantizes $W$ column by column with a min--max asymmetric
+  \item \textbf{Quantization} (\texttt{quantize}): takes the upper
+    Cholesky factor of $H^{-1}$ ($H$ dampened by 1\% of its mean diagonal) and quantizes $W$ column by column with a min--max asymmetric/symmetric
     quantizer, using one scale and zero point per row or per group. After each column, the scaled
     error is pushed onto the remaining columns of the current 128-column block. Each finished block
     then updates all later columns in one matrix multiplication (lazy batch update).
-  \item \textbf{Output}: the dequantized weights, the stored per-group scales and zero points, and the
-    group index of each column are turned back into integer codes and returned as a
-    \texttt{QuantizedWeight}.
+  \item \textbf{Output}: the integer codes of the quantized weights, the per-group scales, and zero points are returned as a
+    \texttt{QuantizedWeight} object.
 \end{itemize}
 % Compared to the official GPTQ code, we have three main optimizations, without changing the algorithm:
 % (1)~the Hessian update is fused into one \texttt{addmm} ($\sim$3.7$\times$ faster);
