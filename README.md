@@ -4,54 +4,23 @@
 
 GPU-accelerated post-training weight quantization (**GPTQ** & **RTN**) and **3-bit / 4-bit quantized inference** for Hugging Face OPT language models (`OPT-125M` through `OPT-30B`), with custom CUDA kernels, memory/timing telemetry, and C4 perplexity evaluation.
 
-All reproduction instructions below have been verified end-to-end on SFU CSIL lab workstations (**NVIDIA RTX 2000 Ada Generation**, 16 GB VRAM, `sm_89`, 31 GiB CPU RAM, NVIDIA driver `595.x` / CUDA `13.2+`, `nvcc 13.3`, no root access required).
-
----
-
-## Repository Structure
-
-```text
-MyGPTQ/
-├── pyproject.toml / uv.lock / .python-version   # Reproducible Python 3.12 + PyTorch cu132 environment (uv)
-├── setup_cuda.py                                # Builds csrc/*.{cpp,cu} into src/quant_cuda*.so
-├── csrc/
-│   ├── quant_cuda.cpp                           # pybind11 bindings for all quantization & inference kernels
-│   ├── quant_cuda_kernel.cu                     # 4-bit GPTQ kernels (v0, v1), unpack_4bit, dequant_4bit_half
-│   ├── qmv_kernel.cu                            # 3-bit quantized matvec kernels (qmv_v0, v1, v2, v2_orig)
-│   └── qmv4_kernel.cu                           # 4-bit coalesced quantized matvec kernels (qmv4_v2, qmv4_v2_orig)
-├── src/
-│   ├── gptq_quantize.py                         # Main GPTQ CLI (--method torch | cuda_v0 | cuda_v1)
-│   ├── rtn_quantize.py                          # Round-to-nearest (RTN) baseline CLI
-│   ├── evaluate.py                              # C4 train/val PPL evaluation on saved checkpoints
-│   ├── run_c4_ppl.py                            # Unquantized FP16 baseline C4 PPL sweep
-│   ├── gptq_core.py                             # PyTorch GPTQ (Tensor-Core torch.addmm + cholesky_inverse_upper)
-│   ├── quant_common.py                          # Block driver, 4-bit packing, meta+mmap loader, QuantizedLinearLayerPacked4
-│   ├── run_utils.py                             # Shared CLI, sweep driver, CSV/JSON/profiler integration
-│   ├── profiler.py                              # CUDA-event GPU/CPU profiler + NVTX + Perfetto trace output
-│   ├── benchmarkutils.py                        # Background VRAM / CPU RAM sampler & atomic TimingCSV
-│   ├── data_c4.py / eval_ppl.py                 # C4 shard loader/cache and whole-GPU / block-by-block PPL eval
-│   ├── opt_model_utils.py                       # Fast OPT model loader & decoder adapter
-│   ├── gptq_orig_kernel.py                      # JIT wrapper for unmodified original GPTQ 3-bit kernel
-│   ├── inference_testing_commons.py             # Random layer generator, fp64 reference, 3-bit pack3 layout
-│   └── quant_pack.py                            # Loader for legacy simple-gptq-v1 safetensors checkpoints
-├── bench/
-│   ├── bench_kernel.py                          # Isolated 3-bit QMV kernel latency (µs) & bandwidth (% peak)
-│   ├── bench_model.py                           # Batch-1 Hugging Face decoding (ms/token & 128-token PPL)
-│   └── engine.py                                # Custom OPT decode engine (static KV cache + fused ReLU/residual)
-├── tests/
-│   ├── test_quant_cuda.py                       # Verifies unpack_4bit, dequant_4bit_half, and GPTQ v0/v1 vs PyTorch
-│   ├── test_qmv.py                              # Verifies 3-bit & 4-bit QMV inference kernels vs fp64 reference
-│   └── test_benchmarkutils.py                   # Unit tests for QuantizationTracker and TimingCSV
-├── third_party/gptq_orig/                       # Unmodified original GPTQ CUDA kernel baseline
-├── results/
-│   ├── quantization_log/                        # Recorded CSIL quantization timing, memory, and PPL CSVs
-│   └── decode_log/                              # Recorded CSIL batch-1 decoding logs (OPT-6.7B, 13B, 30B)
-└── docs/                                        # Environment notes, architecture docs, and presentation slides
-```
-
----
+All reproduction instructions below have been verified end-to-end on branch **`feat/CSIL-compatible-impl`** on SFU CSIL lab workstations (**NVIDIA RTX 2000 Ada Generation**, 16 GB VRAM, `sm_89`, 31 GiB CPU RAM, NVIDIA driver `595.x` / CUDA `13.2+`, `nvcc 13.3`, no root access required).
 
 ## 1. CSIL Environment Setup (No Root Required)
+
+### Step 0: Check out the CSIL branch (`feat/CSIL-compatible-impl`)
+Make sure you are on the `feat/CSIL-compatible-impl` branch before building or running:
+
+```bash
+git clone -b feat/CSIL-compatible-impl https://github.com/CMPT479-982-CUDA-Project-Team/MyGPTQ.git
+cd MyGPTQ
+```
+
+Or, if already cloned:
+```bash
+git fetch origin
+git checkout feat/CSIL-compatible-impl
+```
 
 ### Step 1: Install `uv` (if not already installed)
 ```bash
