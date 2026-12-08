@@ -86,11 +86,13 @@ can be compared. Rebuild the extension (`python setup_cuda.py build_ext --inplac
 ```
 MyGPTQ/
 ├── csrc/
-│   └── qmv_kernel.cu  # our 3-bit quantized matrix-vector kernel
+│   ├── qmv_kernel.cu  # our 3-bit quantized matrix-vector kernels: qmv_v0, qmv_v1, qmv_v2, qmv_v2_orig
+│   ├── qmv4_kernel.cu # our 4-bit kernels: qmv4_v2, qmv4_v2_orig
+│   └── quant_cuda.cpp # Python bindings (thread / k_per_block defaults of each kernel)
 ├── src/
 │   ├── gptq_orig_kernel.py # builds the original GPTQ 3-bit kernel (vecquant3matmul_faster) as the baseline
 │   ├── inference_testing_commons.py  # random test layers, and pack3 (the kernel's 3-bit layout ) 
-│   └── quant_pack.py # loads a simple-gptq-v1 checkpoint (safetensors + quant_config.json) into QuantLinear layers [To be changed to match current saving mechanism]
+│   └── quant_pack.py 
 ├── tests/
 │   └── test_qmv.py  # Test the implementation correctness of custom kernels vs pytorch implementaiton
 ├── bench/
@@ -107,26 +109,42 @@ MyGPTQ/
 **1. Correctness test**
 
 ```bash
-python tests/test_qmv.py
+python tests/test_qmv.py --kernel v2_orig   # one 3-bit kernel: orig, v0, v1, v2, v2_orig (default v0)
+python tests/test_qmv.py --kernel v2_orig_4 --bits 4  # one 4-bit kernel: v2_4, v2_orig_4
+python tests/test_qmv.py --kernel v1 --threads 128 --kpb 256   # another launch setting
 ```
 
-Runs the kernels on the four OPT-6.7B layer shapes (4096→4096, 4096→12288, 4096→16384, 16384→4096) and prints the relative error against an fp64 reference. 
+Runs one kernel on the four OPT-6.7B layer shapes (4096→4096, 4096→12288, 4096→16384, 16384→4096) and prints the relative error against an fp64 reference. 
 
 **2. Kernel benchmark**
 
 ```bash
-python bench/bench_kernel.py
+python bench/bench_kernel.py --kernel orig                          # the original GPTQ kernel (fixed block size)
+python bench/bench_kernel.py --kernel v0 --threads 128
+python bench/bench_kernel.py --kernel v1 --threads 128 --kpb 256
+python bench/bench_kernel.py --kernel v2 --threads 128 --kpb 256
+python bench/bench_kernel.py --kernel v2_orig --threads 256 --kpb 512
+python bench/bench_kernel.py --bits 4 --kernel v2_4 --threads 128 --kpb 256          # 4-bit kernels
+python bench/bench_kernel.py --bits 4 --kernel v2_orig_4 --threads 512 --kpb 1024
 ```
-
-For each layer shape, prints the median time (µs), the achieved bandwidth (GB/s) and its share of the GPU's peak bandwidth.
 
 **3. Model benchmark**
 
 ```bash
-python bench/bench_model.py
+python bench/bench_model.py --layer orig                            # 3-bit OPT-6.7B on the original kernel
+python bench/bench_model.py --layer adjLinearV2Orig                 # ... on our v2_orig (also adjLinearV1, adjLinear = v2)
+python bench/bench_model.py --bits 4 --layer adjLinearV2Orig4       # 4-bit OPT-6.7B on our v2_orig (also adjLinear4 = v2)
+python bench/bench_model.py --bits 3 --layer orig --model facebook/opt-2.7b --ckpt output/opt-2.7b_gptq_cuda_v1_w3_g-1   # another model
 ```
 
-Loads the 3-bit OPT-6.7B, replaces its quantized layers with ones that call the kernel
+
+**4. Our decoding engine**
+
+```bash
+python bench/engine.py                                              # 3-bit OPT-6.7B
+python bench/engine.py --bits 4                                     # 4-bit OPT-6.7B
+python bench/engine.py --bits 3 --model facebook/opt-2.7b --ckpt output/opt-2.7b_gptq_cuda_v1_w3_g-1
+```
 
 ## Adding a new inference kernel
 
