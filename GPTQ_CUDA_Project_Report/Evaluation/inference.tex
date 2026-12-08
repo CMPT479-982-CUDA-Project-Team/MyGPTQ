@@ -77,8 +77,27 @@ loop nor the fused ending changes the accuracy.
 \subsubsection{Model Sizes}
 \label{sec:eval-sizes}
 
-% TODO: decoding time of OPT-1.3B, 2.7B, 6.7B and 13B (original kernel vs our engine, 3 and 4 bits, FP16 where it
-% fits). Runs pending. Note: d = 2560 (2.7B) is not divisible by k_pb = 1024 (4-bit V2-orig default).
+% TODO: decide how to integrate Table~\ref{tab:engine-sizes} with Table~\ref{tab:engine} (and whether to add
+% OPT-1.3B / 2.7B or FP16 baselines).
+
+\begin{table}[t]
+  \centering
+  \caption{Batch-1 decoding latency (ms/token, median over 128 C4 validation tokens) across model sizes on CSIL
+  (RTX 2000 Ada, 16\,GB VRAM) using this repository's GPTQ checkpoints (\texttt{groupsize=-1}).}
+  \label{tab:engine-sizes}
+  \begin{tabular}{|c|l|r|r|r|}
+    \hline
+         &                          & \multicolumn{3}{c|}{Latency (ms/token)} \\ \cline{3-5}
+    Bits & Method                   & OPT-6.7B       & OPT-13B        & OPT-30B        \\ \hline
+    3    & HF + Original            & 16.16          & 28.72          & 61.38          \\ \hline
+    3    & HF + V2                  & 16.18          & 29.14          & 63.87          \\ \hline
+    3    & HF + V2-orig             & 15.77          & 28.54          & 61.11          \\ \hline
+    3    & Our engine (V2-orig)     & \textbf{15.35} & \textbf{27.95} & \textbf{60.22} \\ \hline
+    4    & HF + V2                  & 19.81          & \textbf{36.57} & 79.05          \\ \hline
+    4    & HF + V2-orig             & 19.69          & 37.22          & 79.63          \\ \hline
+    4    & Our engine (V2-orig)     & \textbf{19.22} & 36.63          & \textbf{78.58} \\ \hline
+  \end{tabular}
+\end{table}
 
 % Sources:
 % - 3-bit kernel times: ../gptq/3bit_quant_kernels/results.txt (bench_kernel.py), best setting per kernel.
@@ -89,6 +108,11 @@ loop nor the fused ending changes the accuracy.
 % - 4-bit ms/token and ppl (2026-12-06): bench_model.py --bits 4 --layer adjLinear4 -> 19.80, ppl 8.04;
 %   --layer adjLinearV2Orig4 -> 19.65, ppl 8.05; engine.py --bits 4 -> median 19.20, "ppl HF 8.057, mine 8.052".
 % - Engine vs HF (3-bit): "top-1 agree 128/128, ppl HF 13.430, mine 13.433" (engine.py compare(), 2026-12-06).
+% - CSIL OPT-6.7B / 13B / 30B decoding logs (2026-12-07, RTX 2000 Ada, this repo's w3_g-1 torch & w4_g-1 cuda_v1
+%   checkpoints): results/decode_log/inference_opt-{6.7b,13b,30b}.log.
+%   Engine compare() top-1 agreement: 6.7B 3b 128/128 (HF 10.490, mine 10.489), 4b 128/128 (HF 8.036, mine 8.036);
+%   13B 3b 128/128 (HF 10.235, mine 10.239), 4b 128/128 (HF 7.333, mine 7.337);
+%   30B 3b 127/128 (HF 7.879, mine 7.877), 4b 128/128 (HF 6.840, mine 6.838).
 % - 14.1 us: 391.9 - 377.8; x 32 = 0.45 ms (measured 16.64 - 16.16 = 0.48 ms). V2 vs V1: 16.64 - 16.20 = 0.44 ms.
 % - 4-7%: V1 fc1 128.8/123.4 = +4.4%, fc2 +4.5%; V2 fc1 +5.4%, fc2 +7.0%. V2-orig layer 379.4/377.8 = +0.4%.
 % - 4-bit / 3-bit layer: 502.9 / 379.4 = 1.33.
